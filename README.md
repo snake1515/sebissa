@@ -38,7 +38,7 @@ Los nombres de usuario son únicos en toda la app (ej. `sebissa.admin`, `sebissa
 Usa el mismo proyecto de Moto Speed: **Connect → Session pooler** (puerto 5432), copia la cadena con la contraseña real. Las tablas `mc_` se crean solas.
 
 ### 2. Render
-1. **New → Web Service** → conecta el repo `snake1515/motocontrol`.
+1. **New → Web Service** → conecta el repo `snake1515/sebissa`.
 2. Build: `pip install -r requirements.txt` · Start: `gunicorn app:app --workers 2 --threads 4 --timeout 60`
 3. Environment:
    - `DATABASE_URL` → la cadena de Supabase

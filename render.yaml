@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: motocontrol
+    name: sebissa
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
