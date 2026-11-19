@@ -1,0 +1,244 @@
+{% extends "base.html" %}
+{% macro v(campo, defecto='') %}{{ f.get(campo) if f and f.get(campo) is not none else (p[campo] if p[campo] is not none else defecto) }}{% endmacro %}
+{% macro money(campo) %}{% set x = f.get(campo) if f and f.get(campo) is not none else p[campo] %}{{ (x|round|int) if x is number and x else (x or '') }}{% endmacro %}
+{% block title %}{{ 'Editar' if p.id else 'Nuevo' }} repuesto{% endblock %}
+{% block content %}
+<div class="buscar-fijo no-print">
+  <div class="bf-caja">
+    <span class="bf-lupa">🔍</span>
+    <input class="input" id="bf-q" type="search" autocomplete="off" placeholder="Buscar otro repuesto para editar: nombre, código, marca, moto…">
+    {% if p.id %}<a class="btn sm sec" href="{{ url_for('producto_detalle', pid=p.id) }}">Ver ficha</a>{% endif %}
+    <a class="btn sm sec" href="{{ url_for('productos') }}">Inventario</a>
+  </div>
+  <div class="bf-res" id="bf-res" hidden></div>
+</div>
+<div class="page-head"><div><h1>{{ p.nombre if p.id else 'Nuevo repuesto' }}</h1>{% if p.id %}<p>Stock {{ p.stock|cant }} · costo promedio {{ p.costo_promedio|pesos }} (cambian solo con compras, ventas y ajustes)</p>{% endif %}</div></div>
+<form method="post" enctype="multipart/form-data">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="grid g-main">
+    <div>
+      <div class="card">
+        <h2 style="margin-bottom:12px">Datos del repuesto</h2>
+        <div class="form-row">
+          <div class="field"><label>Código interno 🔒</label><input class="input mono" value="{{ p.codigo_interno or '' }}" placeholder="Se asigna solo al guardar" readonly tabindex="-1" style="background:#f2f2ee;font-weight:700"><div class="hint">Nuestro código de inventario. Lo pone la app y no se puede cambiar.</div></div>
+          <div class="field"><label>Código proveedor / fábrica</label><input class="input mono" name="codigo" value="{{ v('codigo') }}" placeholder="ej. JKM300244"></div>
+          </div>
+        <div class="form-row">
+          <div class="field"><label>Código de barras</label><input class="input mono" name="codigo_barras" value="{{ v('codigo_barras') }}" placeholder="Escanéalo aquí"></div>
+        </div>
+        <div class="field"><label>Nombre *</label><input class="input" name="nombre" value="{{ v('nombre') }}" required placeholder="ej. Pastillas de freno delanteras"></div>
+        <div class="form-row">
+          <div class="field"><label>Categoría</label><select class="input" name="categoria_id"><option value="">—</option>{% for c in categorias %}<option value="{{ c.id }}" {{ 'selected' if (f.get('categoria_id')|string if f else p.categoria_id|string) == c.id|string }}>{{ c.nombre }}</option>{% endfor %}</select></div>
+          <div class="field"><label>Marca</label><input class="input" name="marca" value="{{ v('marca') }}" placeholder="ej. NGK, Yuasa, Bajaj original"></div>
+          <div class="field"><label>Referencia del fabricante</label><input class="input" name="referencia" value="{{ v('referencia') }}"></div>
+        </div>
+        <div class="field"><label>Compatible con (motos)</label><input class="input" name="compatibilidad" value="{{ v('compatibilidad') }}" placeholder="ej. Pulsar 180, Pulsar 200 NS, Discover 125">
+          <div class="hint">Se busca por aquí en el POS y en la tienda: «pastillas ns 200» lo encuentra.</div></div>
+        <div class="field"><label>Equivalencias (modelos de moto)</label>
+          <textarea class="input" name="equivalencias" id="equiv" rows="4" placeholder="Un modelo por línea (o separados por coma):&#10;Pulsar 135&#10;Pulsar NS 200&#10;AKT 100">{{ (f.get('equivalencias') if f and f.get('equivalencias') is not none else (p.equivalencias or '')) }}</textarea>
+          <div class="hint">Cada modelo sale en la tienda como un producto aparte, con la misma foto, precio y stock, y código {{ p.codigo_interno or '0001' }}-1, -2, -3… El buscador del POS y de la tienda también los encuentra por aquí.</div>
+          <div class="note" id="equiv-prev" style="display:none;margin-top:6px"></div></div>
+        <div class="form-row">
+          <div class="field"><label>Ubicación en bodega</label><input class="input" name="ubicacion" value="{{ v('ubicacion') }}" placeholder="ej. E3-C2"></div>
+          <div class="field"><label>Unidad</label><select class="input" name="unidad">{% for u in unidades %}<option {{ 'selected' if v('unidad', 'unidad') == u }}>{{ u }}</option>{% endfor %}</select></div>
+          <div class="field"><label>Stock mínimo</label><input class="input" name="stock_minimo" value="{{ v('stock_minimo', 0)|replace('.0', '') }}" inputmode="decimal"><div class="hint">Avisa para reponer.</div></div>
+        </div>
+        <div class="field"><label>Descripción (se ve en la tienda)</label><textarea class="input" name="descripcion" rows="3">{{ v('descripcion') }}</textarea></div>
+      </div>
+      <div class="card">
+        <h2 style="margin-bottom:4px">Precios</h2>
+        <p class="muted" style="margin-top:0">{% if cfg.cobra_iva %}Con IVA incluido.{% else %}Precio final al cliente.{% endif %} {% if current_user.ve_costos and p.costo_promedio %}Costo promedio actual: <b>{{ p.costo_promedio|pesos }}</b>.{% endif %}</p>
+        <div class="form-row c4">
+          <div class="field"><label>Detal *</label><input class="input precio" name="precio_detal" id="pd" value="{{ money('precio_detal') }}" inputmode="numeric" required></div>
+          <div class="field"><label>Por mayor</label><input class="input precio" name="precio_mayor" id="pm" value="{{ money('precio_mayor') }}" inputmode="numeric"></div>
+          <div class="field"><label>Mecánico / taller</label><input class="input precio" name="precio_taller" id="pt" value="{{ money('precio_taller') }}" inputmode="numeric"></div>
+          {% if cfg.cobra_iva %}<div class="field"><label>IVA %</label><input class="input" name="iva_pct" value="{{ v('iva_pct', cfg.iva_defecto)|replace('.0','') }}"></div>{% endif %}
+        </div>
+        {% if current_user.ve_costos %}
+        {% set gt = p.ganancia_tipo or '' %}
+        <div class="form-row c4" style="margin-top:6px">
+          <div class="field"><label>Ganancia del precio detal</label>
+            <select class="input" name="ganancia_tipo" id="gtipo">
+              <option value="" {{ 'selected' if not gt }}>% general ({{ (cfg.margen_detal or 0)|round(1)|replace('.0','') }} %)</option>
+              <option value="pct" {{ 'selected' if gt == 'pct' }}>% propio de este repuesto</option>
+              <option value="valor" {{ 'selected' if gt == 'valor' }}>Valor fijo en pesos</option>
+            </select>
+            <div class="hint">Para repuestos baratos usa un valor fijo: costo $800 + $1.200 = precio $2.000.</div></div>
+          <div class="field" id="campo-gv" style="{{ '' if gt else 'display:none' }}"><label id="lbl-gv">{{ 'Pesos que se le ganan' if gt == 'valor' else 'Porcentaje' }}</label>
+            <input class="input" name="ganancia_valor" id="gvalor" inputmode="numeric" value="{% if p.ganancia_valor is not none %}{{ '{:,.0f}'.format(p.ganancia_valor).replace(',', '.') if gt == 'valor' else (p.ganancia_valor|string).replace('.0','') }}{% endif %}"></div>
+        </div>
+        <div class="note" id="sug" style="display:none"></div>
+        {% endif %}
+      </div>
+      <div class="card">
+        <h2 style="margin-bottom:4px">Bodega virtual</h2>
+        <p class="muted" style="margin-top:0">Para repuestos que vendes como si los tuvieras, pero que no existen físicamente. Stock 0, se muestran disponibles en el POS, la tienda y la preventa, y la ganancia se calcula con el costo virtual. Cuando los compres de verdad pasan solos al inventario real con costo promedio.</p>
+        {% set es_virtual = (f.get('virtual') if f else p.virtual) %}
+        <label class="check"><input type="checkbox" name="virtual" value="1" id="chk-virtual" {{ 'checked' if es_virtual }} {{ 'disabled' if p.id and not p.virtual and (p.stock or 0) > 0 }}> Está en la bodega virtual</label>
+        {% if p.id and not p.virtual and (p.stock or 0) > 0 %}<div class="hint">Tiene {{ p.stock|cant }} unidades reales; solo un repuesto en 0 puede volver a la bodega virtual.</div>{% endif %}
+        <input type="hidden" name="virtual_form" value="1">
+        {% set vv = (f.get('volver_virtual') if f else (p.volver_virtual if p.id else p.virtual)) %}
+        <label class="check" style="margin-top:8px"><input type="checkbox" name="volver_virtual" value="1" {{ 'checked' if vv }}> Volver a la bodega virtual cuando se venda la última unidad</label>
+        <div class="hint">Al comprarlo entra al inventario real; cuando se agote por ventas, vuelve solo a virtual con el último costo de compra y se sigue vendiendo sin tenerlo.</div>
+        <div class="field" id="campo-cv" style="margin-top:10px;{{ '' if es_virtual else 'display:none' }}"><label>Costo virtual *</label><input class="input" name="costo_virtual" id="cv" value="{{ (f.get('costo_virtual') if f else ((p.costo_virtual|round|int) if p.costo_virtual else '')) or '' }}" inputmode="numeric"><div class="hint">Lo que te costaría comprarlo (precio del proveedor).</div></div>
+      </div>
+      {% if not p.id %}
+      <div class="card" id="card-stock-ini">
+        <h2 style="margin-bottom:4px">Stock inicial (opcional)</h2>
+        <p class="muted" style="margin-top:0">Si ya tienes unidades en el local. Las compras siguientes se suman y promedian el costo.</p>
+        <div class="form-row">
+          <div class="field"><label>Cantidad</label><input class="input" name="stock_inicial" value="{{ f.get('stock_inicial', '') if f else '' }}" inputmode="decimal"></div>
+          <div class="field"><label>Costo unitario</label><input class="input" name="costo_inicial" id="ci" value="{{ f.get('costo_inicial', '') if f else '' }}" inputmode="numeric"></div>
+        </div>
+      </div>
+      {% endif %}
+    </div>
+    <div>
+      <div class="card">
+        <h2 style="margin-bottom:10px">Foto</h2>
+        <img src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v) if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" id="prev" style="width:100%;aspect-ratio:1;object-fit:contain;border-radius:10px;border:1px solid var(--line);background:#fafaf8" alt="">
+        <input class="input" type="file" name="foto" accept="image/*" style="margin-top:8px" onchange="if(this.files[0]) document.getElementById('prev').src = URL.createObjectURL(this.files[0])">
+        <div class="hint">Se reduce sola para que cargue rápido en la tienda.</div>
+      </div>
+      <div class="card">
+        <h2 style="margin-bottom:10px">Publicación</h2>
+        <label class="check"><input type="checkbox" name="en_tienda" value="1" {{ 'checked' if (f.get('en_tienda') if f else p.en_tienda) }}> Mostrar en la tienda online</label>
+        <label class="check" style="margin-top:8px"><input type="checkbox" name="destacado" value="1" {{ 'checked' if (f.get('destacado') if f else p.destacado) }}> Destacado (primero en tienda y POS)</label>
+        {% if p.id %}<label class="check" style="margin-top:8px"><input type="checkbox" name="activo" value="1" {{ 'checked' if p.activo }}> Activo</label>{% endif %}
+      </div>
+      <div class="actions">
+        <button class="btn lg">Guardar</button>
+        {% if not p.id %}<button class="btn sec" name="otro" value="1">Guardar y crear otro</button>{% endif %}
+      </div>
+    </div>
+  </div>
+</form>
+{% if p.id and p.imagen_v %}
+<form method="post" action="{{ url_for('producto_foto_borrar', pid=p.id) }}" style="margin-top:10px"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn ghost sm">Quitar foto</button></form>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    const chk = document.getElementById('chk-virtual');
+    const tog = () => { document.getElementById('campo-cv').style.display = chk.checked ? '' : 'none';
+      const si = document.getElementById('card-stock-ini'); if (si) si.style.display = chk.checked ? 'none' : ''; if (window.sugerir) sugerir(); };
+    chk && chk.addEventListener('change', tog); chk && tog();
+  })();
+</script>
+{% if current_user.ve_costos %}
+<script>
+  const costoActual = {{ (p.costo_ref or 0)|round|int }};
+  const M = { pd: {{ cfg.margen_detal or 0 }}, pm: {{ cfg.margen_mayor or 0 }}, pt: {{ cfg.margen_taller or 0 }} };
+  window.sugerir = sugerir;
+  function sugerir() {
+    const virt = document.getElementById('chk-virtual')?.checked;
+    const c = (virt ? num(document.getElementById('cv')?.value) : num(document.getElementById('ci')?.value)) || costoActual;
+    const box = document.getElementById('sug');
+    if (!c) { box.style.display = 'none'; return; }
+    const r = v => { const p = v < 20000 ? 100 : 500; return Math.ceil(Math.round(v) / p) * p; };
+    const gt = document.getElementById('gtipo')?.value || '';
+    const gv = gt === 'valor' ? num(document.getElementById('gvalor')?.value) : parseFloat(String(document.getElementById('gvalor')?.value || '').replace(',', '.')) || 0;
+    let det = c * (1 + M.pd / 100), regla = `${M.pd} % general`;
+    if (gt === 'pct' && gv > 0) { det = c * (1 + gv / 100); regla = `${gv} % propio`; }
+    if (gt === 'valor' && gv > 0) { det = c + gv; regla = `+ ${COP(gv)} fijos`; }
+    const s = { pd: r(det), pm: r(c * (1 + M.pm / 100)), pt: r(c * (1 + M.pt / 100)) };
+    if (s.pm > s.pd) s.pm = s.pd;
+    if (s.pt > s.pd) s.pt = s.pd;
+    box.style.display = '';
+    box.innerHTML = `Sugerido (costo ${COP(c)}, detal ${regla}): detal <b>${COP(s.pd)}</b> · mayor <b>${COP(s.pm)}</b> · taller <b>${COP(s.pt)}</b> <button type="button" class="btn sm sec" id="usar-sug">Usar</button>`;
+    document.getElementById('usar-sug').onclick = () => { for (const k in s) document.getElementById(k).value = s[k].toLocaleString('es-CO'); };
+  }
+  document.getElementById('ci')?.addEventListener('input', sugerir);
+  document.getElementById('cv')?.addEventListener('input', sugerir);
+  document.getElementById('gvalor')?.addEventListener('input', e => {
+    const g = e.target;
+    if (document.getElementById('gtipo').value === 'valor') { const d = g.value.replace(/\D/g, ''); g.value = d ? Number(d).toLocaleString('es-CO') : ''; }
+    sugerir();
+  });
+  document.getElementById('gtipo')?.addEventListener('change', () => {
+    const t = document.getElementById('gtipo').value, g = document.getElementById('gvalor');
+    document.getElementById('campo-gv').style.display = t ? '' : 'none';
+    document.getElementById('lbl-gv').textContent = t === 'valor' ? 'Pesos que se le ganan' : 'Porcentaje';
+    if (t === 'valor') g.setAttribute('data-pesos', ''); else g.removeAttribute('data-pesos');
+    g.value = ''; sugerir();
+  });
+  if (document.getElementById('gtipo')?.value === 'valor') document.getElementById('gvalor').setAttribute('data-pesos', '');
+  sugerir();
+</script>
+{% endif %}
+<script>
+(function () {
+  const ta = document.getElementById('equiv'), box = document.getElementById('equiv-prev');
+  if (!ta) return;
+  const base = {{ (p.codigo_interno or '')|tojson }} || 'nuevo';
+  const esc = s => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  function prev() {
+    const vistos = new Set(), lista = [];
+    ta.value.split(/[\n,;]+/).map(x => x.trim().replace(/\s+/g, ' ')).forEach(x => { if (x && !vistos.has(x.toLowerCase())) { vistos.add(x.toLowerCase()); lista.push(x); } });
+    if (!lista.length) { box.style.display = 'none'; return; }
+    box.style.display = '';
+    box.innerHTML = '<b>En la tienda saldrá así:</b><br>' + lista.map((m, i) => `<span class="mono">${esc(base)}-${i + 1}</span> · ${esc(m)}`).join('<br>');
+  }
+  ta.addEventListener('input', prev); prev();
+})();
+</script>
+<style>
+  .buscar-fijo { position: sticky; top: 0; z-index: 18; background: var(--bg, #f4f4f2); padding: 8px 0 10px; margin: -8px 0 10px; }
+  .bf-caja { display: flex; gap: 8px; align-items: center; background: #fff; border: 2px solid #f5c400; border-radius: 12px; padding: 6px 8px; box-shadow: 0 4px 14px rgba(0,0,0,.08); }
+  .bf-caja .input { border: 0; box-shadow: none; flex: 1; min-width: 0; font-size: 1rem; }
+  .bf-lupa { padding-left: 4px; }
+  .bf-res { position: absolute; left: 0; right: 0; top: calc(100% - 4px); background: #fff; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.18); max-height: 60vh; overflow: auto; }
+  .bf-it { display: flex; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #eee; cursor: pointer; color: inherit; text-decoration: none; }
+  .bf-it:hover, .bf-it.on { background: #fff7cc; }
+  .bf-it small { color: #777; }
+  .bf-it .der { text-align: right; white-space: nowrap; }
+  .bf-vacio { padding: 12px 14px; color: #777; }
+  @media (max-width: 860px) { .buscar-fijo { top: 58px; } .bf-caja .btn { display: none; } }
+</style>
+<script>
+(function () {
+  const q = document.getElementById('bf-q'), res = document.getElementById('bf-res');
+  const form = document.querySelector('form[method=post]');
+  const actual = {{ p.id or 0 }};
+  let cambios = false, t = null, items = [], sel = -1;
+  form && form.addEventListener('input', e => { if (!e.target.closest('.buscar-fijo')) cambios = true; });
+  form && form.addEventListener('submit', () => { cambios = false; });
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const cop = v => '$ ' + Math.round(v || 0).toLocaleString('es-CO');
+  const ir = id => {
+    if (cambios && !confirm('Tienes cambios sin guardar en este repuesto. ¿Salir sin guardarlos?')) return;
+    cambios = false; location.href = '/productos/' + id + '/editar';
+  };
+  function pintar() {
+    if (!items.length) { res.innerHTML = '<div class="bf-vacio">No encontré repuestos con esa búsqueda.</div>'; res.hidden = false; return; }
+    res.innerHTML = items.map((p, i) => `<a class="bf-it${i === sel ? ' on' : ''}" data-id="${p.id}" href="/productos/${p.id}/editar">
+      <span><b>${esc(p.nombre)}</b>${p.id === actual ? ' <small>(este)</small>' : ''}<br><small>${esc(p.interno ? '#' + p.interno + ' · ' : '')}${esc(p.codigo)}${p.marca ? ' · ' + esc(p.marca) : ''}</small></span>
+      <span class="der">${cop(p.detal)}<br><small>Stock ${p.virtual ? 'virtual' : (+p.stock).toLocaleString('es-CO')}</small></span></a>`).join('');
+    res.hidden = false;
+  }
+  q.addEventListener('input', () => {
+    clearTimeout(t);
+    const txt = q.value.trim();
+    if (txt.length < 2) { res.hidden = true; items = []; return; }
+    t = setTimeout(async () => {
+      try {
+        const r = await fetch('/api/productos?todos=1&q=' + encodeURIComponent(txt));
+        if (txt !== q.value.trim()) return;
+        items = await r.json(); sel = items.length ? 0 : -1; pintar();
+      } catch (e) {}
+    }, 220);
+  });
+  q.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' && items.length) { sel = Math.min(sel + 1, items.length - 1); pintar(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp' && items.length) { sel = Math.max(sel - 1, 0); pintar(); e.preventDefault(); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (items[sel]) ir(items[sel].id); }
+    else if (e.key === 'Escape') { res.hidden = true; }
+  });
+  res.addEventListener('click', e => { const a = e.target.closest('.bf-it'); if (a) { e.preventDefault(); ir(+a.dataset.id); } });
+  document.addEventListener('click', e => { if (!e.target.closest('.buscar-fijo')) res.hidden = true; });
+  q.addEventListener('focus', () => { if (items.length) res.hidden = false; });
+  if (/[?&]guardado=1/.test(location.search)) { q.focus(); history.replaceState(null, '', location.pathname); }
+})();
+</script>
+{% endblock %}

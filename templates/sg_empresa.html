@@ -1,0 +1,79 @@
+{% extends "sg_base.html" %}
+{% block title %}{{ e.nombre if e else 'Nueva empresa' }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>{{ e.nombre if e else 'Nueva empresa / demo' }}</h1>
+  {% if e %}<p class="muted"><span class="badge {{ e.estado_txt[1] }}">{{ e.estado_txt[0] }}</span> · Tienda: <a class="mono" target="_blank" href="{{ url_for('tienda', slug=e.slug) }}">/t/{{ e.slug }}/</a> · Ingreso con su logo: <a class="mono" target="_blank" href="{{ url_for('login', a=e.slug) }}">/login?a={{ e.slug }}</a></p>{% endif %}</div>
+  <a class="btn sec" href="{{ url_for('sg_panel') }}">← Empresas</a>
+</div>
+
+<form method="post" enctype="multipart/form-data" class="card" style="max-width:760px">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="accion" value="guardar">
+  <h2 style="margin-bottom:12px">Datos</h2>
+  <div class="form-row">
+    <div class="field"><label>Nombre del almacén *</label><input class="input" name="nombre" required value="{{ f.nombre or (e.nombre if e else '') }}"></div>
+    {% if not e %}<div class="field"><label>Dirección de su tienda (corta) *</label><input class="input" name="slug" placeholder="sebissa" value="{{ f.slug or '' }}"><p class="hint">Queda en /t/esta-direccion/ — solo letras y números.</p></div>{% endif %}
+  </div>
+  <div class="form-row">
+    <div class="field"><label>Contacto</label><input class="input" name="contacto" value="{{ f.contacto or (e.contacto if e else '') or '' }}"></div>
+    <div class="field"><label>Teléfono / WhatsApp</label><input class="input" name="telefono" value="{{ f.telefono or (e.telefono if e else '') or '' }}"></div>
+    {% if not e %}<div class="field"><label>Ciudad</label><input class="input" name="ciudad" value="{{ f.ciudad or '' }}"></div>{% endif %}
+  </div>
+  <div class="form-row">
+    {% if e %}
+    <div class="field"><label>Estado</label><select class="input" name="estado">{% for k, v in estados.items() %}<option value="{{ k }}" {{ 'selected' if e.estado == k }}>{{ v }}</option>{% endfor %}</select></div>
+    <div class="field"><label>Vence</label><input class="input" type="date" name="vence" value="{{ e.vence.isoformat() if e.vence else '' }}"><p class="hint">Vacío = sin vencimiento.</p></div>
+    {% else %}
+    <div class="field"><label>Estado</label><select class="input" name="estado"><option value="demo">Demo</option><option value="activa" {{ 'selected' if f.estado == 'activa' }}>Activa</option></select></div>
+    <div class="field"><label>Días de demo</label><input class="input" name="dias" value="{{ f.dias or 15 }}"></div>
+    {% endif %}
+  </div>
+  <div class="field"><label>Nota interna</label><input class="input" name="nota" value="{{ f.nota or (e.nota if e else '') or '' }}"></div>
+
+  <h2 style="margin:18px 0 12px">Marca</h2>
+  <div class="form-row">
+    <div class="field"><label>Logo (PNG o JPG)</label><input class="input" type="file" name="logo" accept="image/*">
+      {% if e and colores[2] %}<img src="{{ url_for('logo', slug=e.slug, v=colores[2]) }}" alt="" style="height:70px;margin-top:8px">{% endif %}</div>
+    <div class="field"><label>Color principal (botones, acentos)</label><input class="input" type="color" name="color_acento" value="{{ f.color_acento or (colores[0] if e else '#d7141a') }}" style="height:42px"></div>
+    <div class="field"><label>Color del menú</label><input class="input" type="color" name="color_nav" value="{{ f.color_nav or (colores[1] if e else '#121212') }}" style="height:42px"></div>
+  </div>
+
+  {% if not e %}
+  <h2 style="margin:18px 0 12px">Administrador del almacén</h2>
+  <div class="form-row">
+    <div class="field"><label>Nombre</label><input class="input" name="admin_nombre" value="{{ f.admin_nombre or 'Administrador' }}"></div>
+    <div class="field"><label>Usuario *</label><input class="input" name="admin_user" placeholder="sebissa.admin" value="{{ f.admin_user or '' }}"></div>
+    <div class="field"><label>Clave * (mín. 6)</label><input class="input" type="text" name="admin_password"></div>
+  </div>
+  {% endif %}
+  <button class="btn">{{ 'Guardar cambios' if e else 'Crear empresa' }}</button>
+</form>
+
+{% if e %}
+<div class="card" style="max-width:760px">
+  <h2 style="margin-bottom:12px">Acceso</h2>
+  <form method="post" style="display:flex;gap:8px;flex-wrap:wrap">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn sec" name="accion" value="extender:15">+15 días</button>
+    <button class="btn sec" name="accion" value="extender:30">+30 días</button>
+    <button class="btn sec" name="accion" value="extender:365">+1 año</button>
+    <button class="btn" name="accion" value="activar">Activar sin vencimiento</button>
+    <button class="btn sec" name="accion" value="suspender" onclick="return confirm('¿Suspender {{ e.nombre }}?')">Suspender</button>
+  </form>
+  <form method="post" action="{{ url_for('sg_entrar', eid=e.id) }}" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn">Entrar como soporte →</button></form>
+</div>
+<div class="card" style="max-width:760px">
+  <h2 style="margin-bottom:12px">Usuarios</h2>
+  <div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Nombre</th><th>Rol</th><th>Último ingreso</th></tr></thead><tbody>
+  {% for u in usuarios %}<tr><td class="mono">{{ u.usuario }}</td><td>{{ u.nombre }}</td><td>{{ u.rol_nombre }}{% if not u.activo %} <span class="badge">inactivo</span>{% endif %}</td><td>{{ u.ultimo_ingreso|fh }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <form method="post" class="form-row" style="margin-top:12px;align-items:end">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="accion" value="clave">
+    <div class="field"><label>Cambiar clave de</label><select class="input" name="usuario_id">{% for u in usuarios %}<option value="{{ u.id }}">{{ u.usuario }}</option>{% endfor %}</select></div>
+    <div class="field"><label>Nueva clave</label><input class="input" name="nueva_clave"></div>
+    <div class="field"><button class="btn sec">Cambiar</button></div>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

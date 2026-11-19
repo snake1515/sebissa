@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Caja #{{ t.numero }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Caja #{{ t.numero }}</h1><p>Abrió {{ t.usuario.nombre }} · {{ t.apertura|fh }}{% if t.cierre %} · cerró {{ t.cerrado_por.nombre if t.cerrado_por else '' }} · {{ t.cierre|fh }}{% endif %}</p></div>
+  <div class="actions no-print"><a class="btn dark" href="{{ url_for('turno_ticket', tid=t.id) }}" onclick="if (!event.ctrlKey) { event.preventDefault(); imprimirEnIframe(this.href); }">🖨 Imprimir cuadre</a><a class="btn sec" href="{{ url_for('turnos') }}">← Cierres</a></div>
+</div>
+<div class="grid g2">
+  <div class="card">
+    <h2 style="margin-bottom:10px">Cuadre de efectivo</h2>
+    <div class="sum-row"><span>Base</span><b>{{ t.base|pesos }}</b></div>
+    {% for d in r.medios if d.medio.es_efectivo %}
+      <div class="sum-row"><span>+ Entradas en efectivo</span><b>{{ d.ingresos|pesos }}</b></div>
+      <div class="sum-row"><span>− Salidas en efectivo</span><b>{{ d.egresos|pesos }}</b></div>
+    {% endfor %}
+    {% if r.salidas_clase %}<div style="margin:6px 0 6px 14px">{% for k, v in r.salidas_clase %}<div class="sum-row"><small class="muted">{{ k }}</small><small>{{ v|pesos }}</small></div>{% endfor %}</div>{% endif %}
+    <div class="sum-row big"><span>Debía haber</span><span>{{ (t.efectivo_esperado if t.efectivo_esperado is not none else r.efectivo_esperado)|pesos }}</span></div>
+    {% if t.efectivo_contado is not none %}
+    <div class="sum-row"><span>Contado</span><b>{{ t.efectivo_contado|pesos }}</b></div>
+    <div class="sum-row"><span>{{ 'Sobrante' if t.diferencia > 0 else ('Faltante' if t.diferencia < 0 else 'Diferencia') }}</span><b class="{{ 'neg' if t.diferencia < 0 else ('pos' if t.diferencia > 0 else '') }}">{{ t.diferencia|pesos }}</b></div>
+    {% endif %}
+    {% if t.nota_cierre %}<p class="note">{{ t.nota_cierre }}</p>{% endif %}
+    {% if denoms %}
+    <h3 style="margin:14px 0 6px">Conteo por denominación</h3>
+    {% for titulo, lista in [('Billetes', denominaciones|select('ge', 2000)|list), ('Monedas', denominaciones|select('lt', 2000)|list)] %}
+    <div class="muted" style="margin-top:6px"><b>{{ titulo }}</b></div>
+    {% set ns = namespace(c=0, v=0) %}
+    {% for d in lista %}{% set q = denoms.get(d|string, 0)|int %}{% set ns.c = ns.c + q %}{% set ns.v = ns.v + q * d %}
+    <div class="sum-row"><span>{{ d|pesos }} <small class="muted">× {{ q }}</small></span><span>{{ (q * d)|pesos }}</span></div>{% endfor %}
+    <div class="sum-row"><b>Total {{ titulo|lower }} ({{ ns.c }})</b><b>{{ ns.v|pesos }}</b></div>
+    {% endfor %}
+    {% endif %}
+  </div>
+  <div class="card">
+    <h2 style="margin-bottom:10px">Por medio de pago</h2>
+    {% for d in r.medios %}
+    <div class="sum-row"><span><b>{{ d.medio.nombre }}</b><br><small class="muted">entró {{ d.ingresos|pesos }} · salió {{ d.egresos|pesos }}</small></span><b>{{ d.neto|pesos }}</b></div>
+    {% else %}<p class="muted">Sin movimientos.</p>{% endfor %}
+    <div class="sum-row big"><span>Ventas</span><span>{{ r.ventas_total|pesos }}</span></div>
+    <div class="sum-row"><span>Número de ventas</span><b>{{ r.num_ventas }}</b></div>
+    {% if r.ventas_credito %}<div class="sum-row"><span>Vendido a crédito</span><b>{{ r.ventas_credito|pesos }}</b></div>{% endif %}
+  </div>
+</div>
+<div class="card">
+  <h2 style="margin-bottom:8px">Movimientos</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Hora</th><th>Concepto</th><th>Medio</th><th>Usuario</th><th class="num">Valor</th><th></th></tr></thead>
+    <tbody>{% for m in r.movs|sort(attribute='fecha') %}<tr><td>{{ m.fecha|fh }}</td><td>{% if m.tipo == 'egreso' %}<small class="muted">{{ m.clase }} ·</small> {% endif %}{{ m.concepto }}{% if m.vale %} · <a href="{{ url_for('caja_vale', mid=m.id) }}">{{ m.folio_vale }}</a>{% endif %}{% if m.revertido %}<br><span class="badge warn">Revertido</span> <small class="muted">{{ m.revertido_por.nombre if m.revertido_por else '' }} · {{ m.revertido_fecha|fh if m.revertido_fecha else '' }} · {{ m.revertido_motivo or '' }}</small>{% endif %}</td><td>{{ m.medio.nombre }}</td><td>{{ m.usuario.nombre if m.usuario else '' }}</td>
+      <td class="num {{ 'pos' if m.tipo == 'ingreso' else 'neg' }}">{{ '+' if m.tipo == 'ingreso' else '−' }}{{ m.valor|pesos }}</td>
+      <td>{% if m.reversible %}<form method="post" action="{{ url_for('caja_mov_anular', mid=m.id) }}" data-motivo="Esta caja ya está cerrada: se registrará el movimiento contrario en la caja abierta. ¿Por qué reviertes este movimiento de {{ m.valor|pesos }}?{% if not current_user.puede('admin') %} (Se le avisará al administrador){% endif %}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="motivo"><input type="hidden" name="volver" value="{{ url_for('turno_detalle', tid=t.id) }}"><button class="btn ghost sm">↺ Revertir</button></form>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</div>
+{% endblock %}

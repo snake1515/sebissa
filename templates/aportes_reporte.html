@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Reporte de aportes{% endblock %}
+{% block content %}
+{% set q = {'desde': desde.isoformat() if desde else '', 'hasta': hasta.isoformat() if hasta else '', 'socio': socio_id or ''} %}
+<div class="page-head">
+  <div><h1>Reporte de aportes</h1><p>Lo que ha puesto cada socio, con el detalle de cada aporte.</p></div>
+  <div class="actions">
+    <a class="btn dark" href="{{ url_for('aportes_reporte_archivo', fmt='pdf', modo='sencillo', **q) }}" target="_blank">📄 PDF sencillo</a>
+    <a class="btn dark" href="{{ url_for('aportes_reporte_archivo', fmt='pdf', **q) }}" target="_blank">📄 PDF completo</a>
+    <a class="btn sec" href="{{ url_for('aportes_reporte_archivo', fmt='pdf', descargar=1, **q) }}">⤓ Descargar PDF</a>
+    <a class="btn sec" href="{{ url_for('aportes_reporte_archivo', fmt='xlsx', modo='sencillo', **q) }}">⤓ Excel sencillo</a>
+    <a class="btn sec" href="{{ url_for('aportes_reporte_archivo', fmt='xlsx', **q) }}">⤓ Excel completo</a>
+    <a class="btn ghost" href="{{ url_for('inversion') }}">← Inversión inicial</a>
+  </div>
+</div>
+<form class="filters card">
+  <div class="field"><label>Desde</label><input class="input" type="date" name="desde" value="{{ q.desde }}"></div>
+  <div class="field"><label>Hasta</label><input class="input" type="date" name="hasta" value="{{ q.hasta }}"></div>
+  <div class="field"><label>Socio</label><select class="input" name="socio"><option value="">Todos</option>{% for s in socios %}<option value="{{ s.id }}" {{ 'selected' if s.id == socio_id }}>{{ s.nombre }}</option>{% endfor %}</select></div>
+  <button class="btn dark">Ver</button>
+  {% if desde or hasta or socio_id %}<a class="btn ghost" href="{{ url_for('aportes_reporte') }}">Quitar filtros</a>{% endif %}
+</form>
+
+<div class="kpis">
+  <div class="kpi hl"><div class="lbl">{{ 'Puesto en el periodo' if desde or hasta else 'Registrado en el reporte' }}</div><div class="val">{{ r.total_periodo|pesos }}</div><div class="sub">{{ r.movs|length }} registro(s)</div></div>
+  <div class="kpi"><div class="lbl">Total puesto por los socios</div><div class="val">{{ r.total_socios|pesos }}</div><div class="sub">aportes + compras que pagaron</div></div>
+  <div class="kpi"><div class="lbl">Total invertido</div><div class="val">{{ r.total_invertido|pesos }}</div><div class="sub">en montar el negocio</div></div>
+  <div class="kpi"><div class="lbl">Fondo común {{ 'sin gastar' if r.fondo >= 0 else 'faltante' }}</div><div class="val {{ 'neg' if r.fondo < 0 }}">{{ r.fondo|abs|pesos }}</div><div class="sub">gastado {{ r.del_fondo|pesos }}</div></div>
+</div>
+
+<div class="card">
+  <div class="card-head" style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">
+    <h2 style="margin:0">Listado de aportes</h2>
+    <span><a class="btn sec sm" href="{{ url_for('aportes_reporte_archivo', fmt='pdf', modo='sencillo', **q) }}" target="_blank">📄 PDF</a>
+      <a class="btn sec sm" href="{{ url_for('aportes_reporte_archivo', fmt='xlsx', modo='sencillo', **q) }}">⤓ Excel</a></span></div>
+  <p class="muted" style="margin:4px 0 10px">Cada aporte una sola vez, con los socios que participaron, cuánto puso cada pareja y el valor total. Las parejas se definen en Inversión inicial → Socios.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Fecha</th><th>Concepto</th><th>Socios</th>{% for g in r.grupos_cols %}<th class="num">{{ g }}</th>{% endfor %}<th class="num">Total</th></tr></thead>
+    <tbody>{% for x in r.sencillo %}<tr>
+      <td>{{ x.fecha|f }}</td>
+      <td><b>{{ x.concepto }}</b><br><small class="muted">{{ x.tipo }}{% if x.detalle %} · {{ x.detalle }}{% endif %}{% if x.folio %} · {{ x.folio }}{% endif %}</small></td>
+      <td>{% for n in x.socios %}{{ n }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% if x.socios|length > 1 %}<br><span class="badge">conjunto</span>{% endif %}</td>
+      {% for g in r.grupos_cols %}<td class="num">{{ x.por_grupo[g]|pesos if x.por_grupo[g] else '' }}</td>{% endfor %}
+      <td class="num"><b>{{ x.valor|pesos }}</b></td></tr>
+    {% else %}<tr><td colspan="4" class="empty">Sin aportes en el periodo.</td></tr>{% endfor %}</tbody>
+    {% if r.sencillo %}<tfoot><tr><td colspan="3"><b>Total</b></td>{% for g in r.grupos_cols %}<td class="num"><b>{{ r.tot_grupo[g]|pesos }}</b></td>{% endfor %}<td class="num"><b>{{ r.total_sencillo|pesos }}</b></td></tr>
+      {% if r.grupos_cols|length > 1 %}<tr><td colspan="3" class="muted">Participación</td>{% for g in r.grupos_cols %}<td class="num muted">{{ (r.tot_grupo[g] / r.total_sencillo * 100)|round(1) if r.total_sencillo else 0 }} %</td>{% endfor %}<td class="num muted">100 %</td></tr>{% endif %}</tfoot>{% endif %}
+  </table></div>
+</div>
+
+<div class="card">
+  <h2 style="margin-bottom:8px">Resumen por socio</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Socio</th><th class="num">Puesto en el periodo</th><th class="num">Aportes en dinero (total)</th><th class="num">Compras que pagó</th><th class="num">Total puesto</th><th class="num">Participación</th></tr></thead>
+    <tbody>{% for x in r.socios %}<tr><td><b>{{ x.socio.nombre }}</b><br><small class="muted">{{ x.socio.documento or '' }}</small></td>
+      <td class="num">{{ x.periodo|pesos }}</td><td class="num">{{ x.aportes|pesos }}</td><td class="num">{{ x.pagos|pesos }}</td>
+      <td class="num"><b>{{ x.total|pesos }}</b></td><td class="num"><b>{{ x.pct|round(1) }} %</b></td></tr>
+    {% else %}<tr><td colspan="6" class="empty">No hay socios.</td></tr>{% endfor %}</tbody>
+  </table></div>
+</div>
+
+<div class="card">
+  <h2 style="margin-bottom:4px">Relación por concepto</h2>
+  <p class="muted" style="margin:0 0 10px">En qué se fue lo que puso cada socio: aportes en dinero y cada concepto que pagaron de su bolsillo.</p>
+  {% if r.por_concepto %}<div class="table-wrap"><table>
+    <thead><tr><th>Concepto</th>{% for so in r.cols %}<th class="num">{{ so.nombre }}</th>{% endfor %}<th class="num">Total</th><th class="num">%</th></tr></thead>
+    <tbody>{% for c in r.por_concepto %}
+      <tr style="background:#f6f4ee"><td><b>{{ c.concepto }}</b></td>{% for so in r.cols %}<td class="num"><b>{{ c.por_socio[so.id]|pesos if c.por_socio[so.id] else '—' }}</b></td>{% endfor %}
+        <td class="num"><b>{{ c.total|pesos }}</b></td><td class="num">{{ (c.total / r.total_periodo * 100)|round(1) if r.total_periodo else 0 }} %</td></tr>
+      {% for it in c.lineas %}<tr><td style="padding-left:26px"><small class="muted">{{ it.fecha|f }}</small> · {{ it.concepto }}</td>{% for so in r.cols %}<td class="num">{{ it.por_socio[so.id]|pesos if it.por_socio[so.id] else '' }}</td>{% endfor %}
+        <td class="num">{{ it.total|pesos }}</td><td></td></tr>{% endfor %}
+    {% endfor %}</tbody>
+    <tfoot><tr><td><b>Total</b></td>{% for so in r.cols %}<td class="num"><b>{{ r.en_periodo[so.id]|pesos }}</b></td>{% endfor %}<td class="num"><b>{{ r.total_periodo|pesos }}</b></td><td class="num">100 %</td></tr></tfoot>
+  </table></div>{% else %}<p class="empty">Sin aportes en el periodo.</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2 style="margin-bottom:4px">Detalle: cada aporte de cada socio</h2>
+  <p class="muted" style="margin:0 0 10px">Aportes en dinero al fondo común y compras que cada socio pagó de su bolsillo{{ ' en el periodo' if desde or hasta }}.</p>
+  {% for g in r.grupos %}
+  <h3 style="margin:16px 0 6px">{{ g.socio.nombre }} <small class="muted" style="font-weight:500">· {{ g.movs|length }} registro(s) · {{ g.total|pesos }}</small></h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Fecha</th><th>Tipo</th><th>Recibo</th><th>Concepto</th><th>Medio</th><th class="num">Valor</th></tr></thead>
+    <tbody>{% for m in g.movs %}<tr>
+      <td>{{ m.fecha|f }}</td>
+      <td>{% if m.clase == 'aporte' %}<span class="tag">Aporte en dinero</span>{% else %}<span class="tag" style="background:#fff3c4">Pagó de su bolsillo</span>{% endif %}</td>
+      <td>{% if m.clase == 'aporte' %}<a href="{{ url_for('aporte_recibo', aid=m.id) }}"><b>{{ m.folio }}</b></a>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{{ m.concepto }}{% if m.categoria %}<br><small class="muted">{{ m.categoria }}</small>{% endif %}</td>
+      <td>{{ m.medio }}</td><td class="num">{{ m.valor|pesos }}</td></tr>{% endfor %}</tbody>
+    <tfoot>
+      {% if g.dinero and g.pagos %}<tr><td colspan="5" class="muted">Aportes en dinero</td><td class="num">{{ g.dinero|pesos }}</td></tr>
+      <tr><td colspan="5" class="muted">Pagó de su bolsillo</td><td class="num">{{ g.pagos|pesos }}</td></tr>{% endif %}
+      <tr><td colspan="5"><b>Total {{ g.socio.nombre }}</b></td><td class="num"><b>{{ g.total|pesos }}</b></td></tr>
+    </tfoot>
+  </table></div>
+  {% else %}<p class="empty">Sin aportes en el periodo.</p>{% endfor %}
+  {% if r.grupos|length > 1 %}<div class="sum-row big" style="margin-top:14px;border-top:2px solid var(--ink);padding-top:10px"><span>Total de todos los socios</span><b>{{ r.total_periodo|pesos }}</b></div>{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %} · SoftGest · MotoControl</title>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=STATIC_V) }}">
+  <style>{{ tema_css|safe }} .sg-top{background:var(--nav);color:#fff;padding:12px 24px;display:flex;justify-content:space-between;align-items:center}
+  .sg-top a{color:#fff}.sg-wrap{max-width:1150px;margin:0 auto;padding:22px 18px 60px}
+  .sw{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:middle;border:1px solid rgba(0,0,0,.15)}</style>
+  <meta name="csrf" content="{{ csrf_token() }}">
+</head>
+<body>
+<div class="sg-top"><b>SoftGest · MotoControl — Empresas</b><span><a href="{{ url_for('sg_panel') }}">Empresas</a> · <a href="{{ url_for('cuenta') }}">Mi clave</a> · <a href="{{ url_for('logout') }}">Salir</a></span></div>
+<div class="sg-wrap">
+  {% with msgs = get_flashed_messages(with_categories=true) %}{% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}{% endwith %}
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>

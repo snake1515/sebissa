@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Acceso pausado · MotoControl</title>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=STATIC_V) }}">
+  <style>{{ tema_css|safe }}</style>
+</head>
+<body style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px">
+  <div class="card" style="max-width:460px;text-align:center;padding:28px 24px">
+    <img src="{{ url_for('logo', v=cfg.logo_v, f='c') }}" alt="" style="width:90px;height:90px;border-radius:50%;object-fit:cover;margin-bottom:12px">
+    {% if emp.estado == 'suspendida' %}
+      <h1 style="font-size:1.4rem">El acceso de {{ emp.nombre }} está suspendido</h1>
+      <p class="muted">Comunícate con SoftGest para reactivarlo.</p>
+    {% elif emp.estado == 'demo' %}
+      <h1 style="font-size:1.4rem">Tu demo de MotoControl terminó</h1>
+      <p class="muted">La prueba gratis de <b>{{ emp.nombre }}</b> venció el {{ emp.vence.strftime('%d/%m/%Y') }}.</p>
+    {% else %}
+      <h1 style="font-size:1.4rem">Tu plan venció</h1>
+      <p class="muted">El acceso de <b>{{ emp.nombre }}</b> venció el {{ emp.vence.strftime('%d/%m/%Y') }}.</p>
+    {% endif %}
+    <div class="note" style="text-align:left;margin:16px 0">✔ <b>Tus datos están guardados</b>: repuestos, ventas, caja, clientes, cartera, rutas y nómina. Al activar sigues donde quedaste.</div>
+    {% if wa %}<a class="btn" style="width:100%;margin-bottom:8px" href="{{ wa }}" target="_blank">💬 Activar por WhatsApp con SoftGest</a>{% endif %}
+    <a class="btn sec" style="width:100%" href="{{ url_for('logout') }}">Salir</a>
+  </div>
+</body>
+</html>

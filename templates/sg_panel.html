@@ -1,0 +1,38 @@
+{% extends "sg_base.html" %}
+{% block title %}Empresas{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Empresas</h1><p class="muted">Almacenes que usan MotoControl. Cada uno ve solo sus datos, con su logo, colores y su propia tienda online.</p></div>
+  <a class="btn" href="{{ url_for('sg_nueva') }}">＋ Nueva empresa / demo</a>
+</div>
+<div class="kpis">
+  <div class="kpi"><div class="lbl">En demo</div><div class="val">{{ cuenta.demo }}</div></div>
+  <div class="kpi"><div class="lbl">Activas</div><div class="val">{{ cuenta.activa }}</div></div>
+  <div class="kpi"><div class="lbl">Vencidas sin activar</div><div class="val">{{ vencidas }}</div></div>
+  <div class="kpi"><div class="lbl">Suspendidas</div><div class="val">{{ cuenta.suspendida }}</div></div>
+</div>
+<div class="card">
+  <div class="table-wrap"><table>
+    <thead><tr><th>Empresa</th><th>Estado</th><th>Admin</th><th class="r">Repuestos</th><th class="r">Ventas</th><th>Última venta</th><th>Tienda</th><th></th></tr></thead>
+    <tbody>
+    {% for e in empresas %}{% set st = e.estado_txt %}
+      <tr>
+        <td><a href="{{ url_for('sg_empresa', eid=e.id) }}"><b>{{ e.nombre }}</b></a><br><small class="muted">{{ e.contacto or '' }}{% if e.telefono %} · {{ e.telefono }}{% endif %} · creada {{ e.creado|f }}</small></td>
+        <td><span class="badge {{ st[1] }}">{{ st[0] }}</span></td>
+        <td><span class="mono">{{ admins[e.id].usuario if e.id in admins else '—' }}</span><br><small class="muted">{{ nusers.get(e.id, 0) }} usuario(s)</small></td>
+        <td class="r">{{ nprod.get(e.id, 0) }}</td>
+        <td class="r">{{ nventas.get(e.id, 0) }}</td>
+        <td>{{ ultima[e.id]|f if ultima.get(e.id) else '—' }}</td>
+        <td><a href="{{ url_for('tienda', slug=e.slug) }}" target="_blank" class="mono">/t/{{ e.slug }}/</a></td>
+        <td class="r" style="white-space:nowrap">
+          <a class="btn sec sm" href="{{ url_for('sg_empresa', eid=e.id) }}">Gestionar</a>
+          <form method="post" action="{{ url_for('sg_entrar', eid=e.id) }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn sm">Entrar</button></form>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="8" class="muted">Aún no hay empresas. Crea la primera con «Nueva empresa».</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</div>
+{% endblock %}

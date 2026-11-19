@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block title %}Caja{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Caja y cuadre</h1><p>Apertura con base, entradas y salidas de dinero, y cierre con arqueo.</p></div>
+  <div class="actions"><button type="button" class="btn sec" onclick="abrirCajon()">🔓 Abrir cajón</button><a class="btn sec" href="{{ url_for('turnos') }}">Historial de cierres</a></div>
+</div>
+{% if not t %}
+<div class="grid g2">
+  <form class="card" method="post" action="{{ url_for('caja_abrir') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h2 style="margin-bottom:10px">Abrir caja</h2>
+    <div class="field"><label>Base en efectivo</label><input class="input" name="base" inputmode="numeric" placeholder="ej. 100.000" value="{{ (ultimo.efectivo_contado|round|int) if ultimo and ultimo.efectivo_contado else '' }}" required>
+      <div class="hint">El dinero con el que arranca la caja para dar cambio.{% if ultimo %} El último cierre dejó {{ ultimo.efectivo_contado|pesos }} contados.{% endif %}</div></div>
+    <div class="field"><input class="input" name="nota" placeholder="Nota (opcional)"></div>
+    <button class="btn ok lg">Abrir caja</button>
+  </form>
+  {% if ultimo %}
+  <div class="card">
+    <h2 style="margin-bottom:10px">Último cierre · caja #{{ ultimo.numero }}</h2>
+    <div class="sum-row"><span>Cerró</span><b>{{ ultimo.cerrado_por.nombre if ultimo.cerrado_por else '' }} · {{ ultimo.cierre|fh }}</b></div>
+    <div class="sum-row"><span>Efectivo esperado</span><b>{{ ultimo.efectivo_esperado|pesos }}</b></div>
+    <div class="sum-row"><span>Efectivo contado</span><b>{{ ultimo.efectivo_contado|pesos }}</b></div>
+    <div class="sum-row"><span>Diferencia</span><b class="{{ 'neg' if ultimo.diferencia < 0 else ('pos' if ultimo.diferencia > 0 else '') }}">{{ ultimo.diferencia|pesos }}</b></div>
+    <a href="{{ url_for('turno_detalle', tid=ultimo.id) }}">Ver detalle</a>
+  </div>
+  {% endif %}
+</div>
+{% else %}
+<div class="kpis">
+  <div class="kpi hl"><div class="lbl">Efectivo que debe haber</div><div class="val">{{ r.efectivo_esperado|pesos }}</div><div class="sub">base {{ t.base|pesos }} + entradas − salidas</div></div>
+  <div class="kpi"><div class="lbl">Ventas del turno</div><div class="val">{{ r.ventas_total|pesos }}</div><div class="sub">{{ r.num_ventas }} venta(s){% if r.ventas_credito %} · {{ r.ventas_credito|pesos }} a crédito{% endif %}</div></div>
+  <div class="kpi"><div class="lbl">Entradas</div><div class="val pos">{{ r.ingresos|pesos }}</div><div class="sub">todos los medios</div></div>
+  <div class="kpi"><div class="lbl">Salidas</div><div class="val neg">{{ r.egresos|pesos }}</div><div class="sub">gastos, pagos, devoluciones</div></div>
+</div>
+<div class="grid g-main">
+  <div>
+    <div class="card">
+      <div class="card-head"><h2>Caja #{{ t.numero }} · por medio de pago</h2><span class="muted">abrió {{ t.usuario.nombre }} · {{ t.apertura|fh }}</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Medio</th><th class="num">Entradas</th><th class="num">Salidas</th><th class="num">Neto</th></tr></thead>
+        <tbody>
+          <tr><td>Base inicial (efectivo)</td><td class="num">{{ t.base|pesos }}</td><td></td><td class="num">{{ t.base|pesos }}</td></tr>
+          {% for d in r.medios %}<tr><td><b>{{ d.medio.nombre }}</b> <span class="badge">{{ TIPOS_MEDIO[d.medio.tipo] }}</span></td><td class="num">{{ d.ingresos|pesos }}</td><td class="num">{{ d.egresos|pesos }}</td><td class="num"><b>{{ d.neto|pesos }}</b></td></tr>{% endfor %}
+        </tbody>
+      </table></div>
+      <p class="hint">Las transferencias se verifican en la app del banco o Nequi; el efectivo se cuenta al cerrar.</p>
+    </div>
+    {% if r.salidas_clase %}
+    <div class="card">
+      <div class="card-head"><h2>Salidas por tipo</h2>{% if current_user.puede('admin') %}<a href="{{ url_for('caja_egresos') }}">Ver egresos del mes</a>{% endif %}</div>
+      <div class="table-wrap"><table><tbody>
+        {% for k, v in r.salidas_clase %}<tr><td>{{ k }}</td><td class="num neg">{{ v|pesos }}</td></tr>{% endfor %}
+      </tbody></table></div>
+    </div>
+    {% endif %}
+    <div class="card">
+      <h2 style="margin-bottom:8px">Movimientos del turno</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Hora</th><th>Concepto</th><th>Medio</th><th class="num">Valor</th><th></th></tr></thead>
+        <tbody>{% for m in r.movs|sort(attribute='fecha', reverse=true) %}
+          <tr><td>{{ m.fecha.strftime('%I:%M %p') }}</td><td>{% if m.tipo == 'egreso' %}<span class="badge {{ 'warn' if m.origen == 'caja_menor' else ('blue' if m.origen in ('compra', 'proveedor') else '') }}">{{ m.clase }}</span> {% endif %}{{ m.concepto }}{% if m.vale %} · <a href="{{ url_for('caja_vale', mid=m.id) }}">{{ m.folio_vale }}</a>{% endif %}<br><small class="muted">{{ m.usuario.nombre if m.usuario else '' }}{% if m.beneficiario %} · recibió {{ m.beneficiario }}{% endif %}</small></td><td>{{ m.medio.nombre }}</td>
+            <td class="num {{ 'pos' if m.tipo == 'ingreso' else 'neg' }}">{{ '+' if m.tipo == 'ingreso' else '−' }}{{ m.valor|pesos }}</td>
+            <td>{% if m.reversible %}<form method="post" action="{{ url_for('caja_mov_anular', mid=m.id) }}" data-motivo="¿Por qué reviertes este movimiento de {{ m.valor|pesos }}?{% if not current_user.puede('admin') %} (Se le avisará al administrador){% endif %}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="motivo"><button class="btn ghost sm" title="Revertir movimiento">↺ Revertir</button></form>{% endif %}</td></tr>
+        {% else %}<tr><td colspan="5" class="empty">Sin movimientos todavía.</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </div>
+  </div>
+  <div>
+    <form class="card" method="post" action="{{ url_for('caja_movimiento') }}" id="f-mov">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:10px">Entrada o salida de dinero</h2>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <label class="check"><input type="radio" name="tipo" value="egreso" checked> Salida</label>
+        <label class="check"><input type="radio" name="tipo" value="ingreso"> Entrada</label>
+      </div>
+      <div id="bloque-salida">
+        <div class="field" style="margin-top:8px"><label>Tipo de salida *</label>
+          <select class="input" name="clase" id="clase">
+            <option value="">— Elige —</option>
+            <option value="proveedor">Pago a proveedor</option>
+            <option value="caja_menor">Caja menor</option>
+            <option value="otro">Otra salida (consignación, retiro del dueño…)</option>
+          </select></div>
+        <div id="b-prov" style="display:none">
+          <div class="field"><label>Proveedor *</label><select class="input" name="proveedor_id" id="prov"><option value="">— Elige —</option>{% for p in proveedores %}<option value="{{ p.id }}">{{ p.nombre }}</option>{% endfor %}</select>
+            {% if not proveedores %}<div class="hint">No hay proveedores. <a href="{{ url_for('proveedor_form') }}">Crea uno</a>.</div>{% endif %}</div>
+          <div class="field"><label>Abona a la compra (opcional)</label><select class="input" name="compra_id" id="compra"><option value="">Pago sin compra (anticipo u otro)</option>
+            {% for c in compras_pend %}<option value="{{ c.id }}" data-prov="{{ c.proveedor_id or '' }}" data-saldo="{{ c.saldo|round|int }}">C-{{ '%05d'|format(c.numero) }}{% if c.factura %} · Fact. {{ c.factura }}{% endif %} · debe {{ c.saldo|pesos }}</option>{% endfor %}</select>
+            <div class="hint">Si eliges una compra, el pago se descuenta de lo que le debes.</div></div>
+        </div>
+        <div id="b-menor" style="display:none">
+          <div class="field"><label>En qué se gastó *</label><select class="input" name="categoria">{% for c in cats_menor %}<option>{{ c }}</option>{% endfor %}</select></div>
+          <div class="field"><label>Quién recibe la plata</label><input class="input" name="beneficiario" placeholder="Nombre de quien recibe / proveedor del gasto"></div>
+          <div class="hint">Queda como gasto del negocio y se genera un vale numerado para firmar.</div>
+        </div>
+      </div>
+      <div class="field" style="margin-top:8px"><input class="input" name="concepto" id="concepto" placeholder="Concepto / detalle"></div>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <div class="field"><input class="input" name="valor" id="valor-mov" placeholder="Valor" inputmode="numeric" required></div>
+        <div class="field"><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+      </div>
+      <button class="btn dark">Registrar</button>
+      <p class="hint">Para gastos grandes del negocio (arriendo, servicios) usa <a href="{{ url_for('gastos') }}">Gastos</a>.</p>
+    </form>
+    {% if current_user.puede('admin') %}
+    <form class="card" method="post" action="{{ url_for('caja_ajuste') }}" style="margin-top:16px;border-left:4px solid var(--red)" data-confirm="¿Registrar este ajuste de caja?">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:4px">Ajuste de caja <span class="badge">Solo administrador</span></h2>
+      <p class="hint" style="margin-top:0">Para corregir la caja: sacar dinero de prueba, cuadrar un faltante o sobrante ya revisado.</p>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <label class="check"><input type="radio" name="tipo" value="egreso" checked> Sacar dinero</label>
+        <label class="check"><input type="radio" name="tipo" value="ingreso"> Meter dinero</label>
+      </div>
+      <div class="field" style="margin-top:8px"><input class="input" name="motivo" required minlength="5" placeholder="Motivo: retiro de dinero de prueba, sobrante del día…"></div>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <div class="field"><input class="input" name="valor" placeholder="Valor" inputmode="numeric" required></div>
+        <div class="field"><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+      </div>
+      <button class="btn dark">Registrar ajuste</button>
+    </form>
+    {% endif %}
+
+    <form class="card" method="post" action="{{ url_for('caja_cerrar') }}" id="f-cierre" data-confirm="¿Cerrar la caja? Después no se puede reabrir.">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:6px">Cerrar caja (arqueo)</h2>
+      <p class="muted" style="margin-top:0">Cuenta los billetes y monedas que hay en el cajón.</p>
+      <table class="lines">
+        {% for d in denominaciones %}
+        <tr><td style="width:45%">{{ d|pesos }}</td><td><input class="input den" name="d_{{ d }}" data-v="{{ d }}" inputmode="numeric" placeholder="0" style="text-align:right"></td><td class="num" style="width:110px" id="s_{{ d }}"></td></tr>
+        {% endfor %}
+      </table>
+      <div class="sum-row big"><span>Contado</span><span id="contado">$ 0</span></div>
+      <div class="sum-row"><span>Debe haber</span><b>{{ r.efectivo_esperado|pesos }}</b></div>
+      <div class="sum-row"><span>Diferencia</span><b id="dif">$ 0</b></div>
+      <div class="field" style="margin-top:8px"><textarea class="input" name="nota" rows="2" placeholder="Observaciones (obligatorio si hay sobrante o faltante)"></textarea></div>
+      <button class="btn lg" style="width:100%">Cerrar caja</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if t %}
+<script>
+  const esperado = {{ r.efectivo_esperado }};
+  function contar() {
+    let tot = 0;
+    document.querySelectorAll('.den').forEach(i => { const s = Math.max(Math.round(num(i.value)), 0) * Number(i.dataset.v); tot += s; document.getElementById('s_' + i.dataset.v).textContent = s ? COP(s) : ''; });
+    document.getElementById('contado').textContent = COP(tot);
+    const d = tot - esperado, el = document.getElementById('dif');
+    el.textContent = (d > 0 ? '+' : '') + COP(d); el.className = d < 0 ? 'neg' : (d > 0 ? 'pos' : '');
+  }
+  document.querySelectorAll('.den').forEach(i => i.addEventListener('input', contar));
+  (function () {
+    const f = document.getElementById('f-mov'), clase = document.getElementById('clase'), prov = document.getElementById('prov'), compra = document.getElementById('compra');
+    function ver() {
+      const salida = f.tipo.value === 'egreso';
+      document.getElementById('bloque-salida').style.display = salida ? '' : 'none';
+      document.getElementById('b-prov').style.display = salida && clase.value === 'proveedor' ? '' : 'none';
+      document.getElementById('b-menor').style.display = salida && clase.value === 'caja_menor' ? '' : 'none';
+      document.getElementById('concepto').placeholder = !salida ? 'Concepto: base extra, préstamo del dueño…' : clase.value === 'caja_menor' ? 'Detalle: domicilio a cliente, tinto, cinta…' : clase.value === 'proveedor' ? 'Nota del pago (opcional si abonas a una compra)' : 'Concepto';
+      [...compra.options].forEach(o => { if (o.value) o.hidden = prov.value && o.dataset.prov !== prov.value; });
+      if (compra.selectedOptions[0]?.hidden) compra.value = '';
+    }
+    f.querySelectorAll('[name=tipo]').forEach(x => x.addEventListener('change', ver));
+    clase.addEventListener('change', ver); prov.addEventListener('change', ver);
+    compra.addEventListener('change', () => { const o = compra.selectedOptions[0]; if (o && o.value) { prov.value = o.dataset.prov; document.getElementById('valor-mov').value = Number(o.dataset.saldo).toLocaleString('es-CO'); } ver(); });
+    ver();
+  })();
+</script>
+{% endif %}
+{% endblock %}

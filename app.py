@@ -1,0 +1,3595 @@
+"""MotoControl (SoftGest) — punto de venta, caja, inventario con costo promedio, cartera, nómina,
+preventa en ruta, reportes y tienda online para almacenes de repuestos de moto. MULTIEMPRESA:
+cada almacén (empresa) ve solo sus datos; SoftGest los administra desde /softgest."""
+import json
+import os
+import re
+import secrets
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta
+from functools import wraps
+from io import BytesIO
+from urllib.parse import quote
+
+from dotenv import load_dotenv
+from flask import (Flask, Response, abort, flash, jsonify, redirect, render_template, request,
+                   g, send_file, session, url_for)
+from flask_login import LoginManager, current_user, login_required, login_user, logout_user
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
+
+import facturacion
+from models import siguiente as _siguiente
+from models import (ESTADOS_EMPRESA, Config, Empresa, empresa_id_actual, semilla_empresa, set_empresa)
+import inversion as invmod
+import exportar
+import importador
+import nomina as nom
+import reportes as rpt
+from models import (CATEGORIAS_CAJA_MENOR, separar_equivalencias, asignar_codigo_interno, leido_por, marcar_leido, mensajes_de, mensajes_sin_leer, normalizar, DIAS, RESULTADOS_VISITA, Ruta, Visita, CargaMasiva, migrar, CATEGORIAS_GASTO, LISTAS_PRECIO, MOTIVOS_AJUSTE, ROLES, TIPOS_MEDIO, TIPOS_MOV,
+                    TIPOS_PAGO_EMP, UNIDADES, Ajuste, Categoria, Cliente, Compra, Cotizacion,
+                    AporteSocio, CATEGORIAS_INVERSION, GastoFijo, Inversion, InversionPago, InversionSoporte, Socio, TIPOS_INVERSION,
+                    Empleado, Gasto, MedioPago, Mensaje, MovCaja, Movimiento, PagoNomina, Pedido, Producto,
+                    Proveedor, Turno, Usuario, Venta, ahora, config, db, semilla)
+import services
+from services import (ErrorNegocio, abrir_turno, anular_ajuste, anular_compra, anular_mov_caja,
+                      anular_venta, cant, cerrar_turno, crear_pedido, devolver, guardar_cotizacion,
+                      mov_caja, pagar_compra, pedido_vencido, pesos, registrar_abono, registrar_ajuste,
+                      registrar_compra, registrar_venta, registrar_visita, crear_pedido_preventa, reservado_por_producto, resumen_turno,
+                      saldo_cliente, turno_abierto)
+
+load_dotenv()
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or secrets.token_hex(32)
+db_url = (os.getenv("DATABASE_URL") or "sqlite:///motocontrol.db").strip().strip('"').strip("'")
+if "[YOUR-PASSWORD]" in db_url:
+    raise SystemExit("ERROR DATABASE_URL: aún contiene [YOUR-PASSWORD]. Pon la contraseña real de Supabase.")
+if db_url.startswith("postgres://"):
+    db_url = db_url.replace("postgres://", "postgresql://", 1)
+app.config["SQLALCHEMY_DATABASE_URI"] = db_url
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True, "pool_recycle": 280}
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["REMEMBER_COOKIE_DURATION"] = timedelta(days=30)
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=14)
+if os.getenv("RENDER"):
+    app.config["SESSION_COOKIE_SECURE"] = True
+    app.config["REMEMBER_COOKIE_SECURE"] = True
+app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 60 * 60 * 24 * 30
+STATIC_V = (os.getenv("RENDER_GIT_COMMIT") or secrets.token_hex(4))[:8]
+try:
+    from flask_compress import Compress
+    Compress(app)
+except ImportError:
+    pass
+
+db.init_app(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+login_manager.login_message = "Inicia sesión para continuar."
+login_manager.login_message_category = "info"
+
+
+@login_manager.user_loader
+def cargar_usuario(uid):
+    return db.session.get(Usuario, int(uid), execution_options={"todas_empresas": True})
+
+
+# ================================================================ utilidades
+def n(valor, defecto=0.0):
+    """Texto a número aceptando 1.500,5 / 1500.5 / $ 1.500."""
+    if valor is None:
+        return defecto
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    v = str(valor).strip().replace(" ", "").replace("$", "")
+    if not v:
+        return defecto
+    if "," in v and "." in v:
+        v = v.replace(".", "").replace(",", ".")
+    elif "," in v:
+        v = v.replace(",", ".")
+    elif v.count(".") > 1 or (v.count(".") == 1 and len(v.split(".")[1]) == 3):
+        v = v.replace(".", "")
+    try:
+        return float(v)
+    except ValueError:
+        return defecto
+
+
+def pct(valor, defecto=0.0):
+    """Porcentajes y decimales: 0,522 / 0.522 / 19 (sin la regla de miles)."""
+    try:
+        return float(str(valor).strip().replace("%", "").replace(",", ".")) if str(valor or "").strip() else defecto
+    except ValueError:
+        return defecto
+
+
+def _fecha(txt, defecto=None):
+    try:
+        return datetime.strptime(txt or "", "%Y-%m-%d").date()
+    except ValueError:
+        return defecto
+
+
+def fecha_form(texto):
+    d = _fecha(texto)
+    hoy = ahora()
+    if d is None or d == hoy.date():
+        return hoy
+    return datetime.combine(d, datetime.min.time()).replace(hour=12)
+
+
+def periodo():
+    hoy = ahora().date()
+    desde = _fecha(request.args.get("desde"), hoy.replace(day=1))
+    hasta = _fecha(request.args.get("hasta"), hoy)
+    if hasta < desde:
+        desde, hasta = hasta, desde
+    return desde, hasta
+
+
+def rango_dt(desde, hasta):
+    return datetime.combine(desde, datetime.min.time()), datetime.combine(hasta + timedelta(days=1), datetime.min.time())
+
+
+def slug_valido(txt):
+    t = re.sub(r"[^a-z0-9]+", "-", normalizar(txt or "")).strip("-")
+    return t[:40]
+
+
+def requiere(*roles):
+    def deco(f):
+        @wraps(f)
+        @login_required
+        def envuelta(*a, **kw):
+            if not current_user.puede(*roles):
+                flash("Tu usuario no tiene permiso para esa sección.", "err")
+                return redirect(url_for("inicio_usuario"))
+            return f(*a, **kw)
+        return envuelta
+    return deco
+
+
+def errores_flash(e):
+    for m in e.errores:
+        flash(m, "err")
+
+
+def get_or_404(modelo, oid):
+    obj = db.session.get(modelo, oid)
+    if obj is None:
+        abort(404)
+    return obj
+
+
+def wa_link(numero, texto):
+    num = "".join(ch for ch in (numero or "") if ch.isdigit())
+    if len(num) == 10:
+        num = "57" + num
+    return f"https://wa.me/{num}?text={quote(texto)}" if num else f"https://wa.me/?text={quote(texto)}"
+
+
+def procesar_imagen(archivo, lado=1000):
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(archivo)
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            img = img.convert("RGBA")
+            fondo = Image.new("RGB", img.size, (255, 255, 255))
+            fondo.paste(img, mask=img.split()[-1])
+            img = fondo
+        else:
+            img = img.convert("RGB")
+        img.thumbnail((lado, lado))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=82, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        raise ErrorNegocio("No pude leer la imagen. Usa una foto JPG o PNG.")
+
+
+# límites sencillos contra abuso (login y pedidos de la tienda)
+_intentos = defaultdict(list)
+
+
+def limitar(clave, maximo, segundos):
+    t = time.time()
+    lst = [x for x in _intentos[clave] if t - x < segundos]
+    _intentos[clave] = lst
+    if len(lst) >= maximo:
+        return False
+    lst.append(t)
+    return True
+
+
+def ip():
+    return (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+
+
+# ======================================================== empresa activa de cada petición
+# Rutas que se pueden usar sin empresa activa o con la empresa bloqueada
+LIBRES = {"static", "login", "logout", "cuenta", "bloqueado", "salud", "raiz", "service_worker", "manifest",
+          "robots", "logo", "logo_recibo", "img_producto"}
+
+
+def _empresa_por_slug(slug):
+    return Empresa.query.filter(Empresa.slug == (slug or "").lower()).first()
+
+
+@app.url_value_preprocessor
+def _contexto_empresa(endpoint, values):
+    """Define la empresa activa: la de la dirección (/t/<slug>/… tienda pública, /e/<slug>/… imágenes),
+    la del usuario que inició sesión, o la que SoftGest está atendiendo."""
+    set_empresa(None)
+    g.empresa, g.soporte = None, False
+    if endpoint == "static":
+        return
+    if values and "slug" in values:
+        emp = _empresa_por_slug(values.pop("slug"))
+        if emp is None:
+            abort(404)
+        g.empresa = emp
+        set_empresa(emp.id)
+        return
+    if not current_user.is_authenticated:
+        return
+    if current_user.rol == "superadmin":
+        emp = db.session.get(Empresa, session["soporte_empresa"]) if session.get("soporte_empresa") else None
+        if emp:
+            g.empresa, g.soporte = emp, True
+            set_empresa(emp.id)
+        return
+    emp = current_user.empresa
+    if emp is not None:
+        g.empresa = emp
+        set_empresa(emp.id)
+
+
+@app.url_defaults
+def _slug_por_defecto(endpoint, values):
+    if "slug" not in values and app.url_map.is_endpoint_expecting(endpoint, "slug"):
+        emp = g.get("empresa")
+        if emp is not None:
+            values["slug"] = emp.slug
+
+
+@app.before_request
+def _control_empresa():
+    ep = request.endpoint or ""
+    if ep == "static" or not current_user.is_authenticated or (request.view_args or {}).get("_publico"):
+        return None
+    if current_user.rol == "superadmin":
+        if g.empresa is None and not ep.startswith("sg_") and ep not in LIBRES:
+            return redirect(url_for("sg_panel"))
+        return None
+    if ep.startswith("sg_"):
+        abort(404)
+    emp = current_user.empresa
+    if emp is None:
+        logout_user()
+        return redirect(url_for("login"))
+    if emp.bloqueada and ep not in LIBRES:
+        return redirect(url_for("bloqueado"))
+    return None
+
+
+# ======================================================== CSRF y contexto
+def csrf_token():
+    if "_csrf" not in session:
+        session["_csrf"] = secrets.token_urlsafe(24)
+    return session["_csrf"]
+
+
+@app.before_request
+def proteger_post():
+    if request.method == "POST":
+        enviado = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+        if not enviado or not secrets.compare_digest(enviado, session.get("_csrf", "")):
+            if request.is_json or request.headers.get("X-CSRF-Token") is not None:
+                return jsonify(ok=False, errores=["La sesión expiró. Recarga la página."]), 400
+            flash("La página estaba vieja. Intenta de nuevo.", "err")
+            return redirect(request.referrer or url_for("login"))
+
+
+# =============================================== avisos de cambios para todos los usuarios
+# endpoint → pestaña. Cada POST exitoso (redirige y no dejó errores) deja un mensaje para los demás usuarios
+# en el mismo buzón de las ventas anuladas. No incluye la operación diaria (ventas, caja, tienda, preventa).
+AVISOS_CAMBIOS = {
+    "producto_form": "Repuestos", "producto_foto_borrar": "Repuestos", "productos_imagenes_zip": "Repuestos",
+    "categorias": "Categorías",
+    "compra_nueva": "Compras", "compra_pago": "Compras", "compra_devolver": "Compras", "compra_anular": "Compras",
+    "proveedor_form": "Proveedores",
+    "ajuste_nuevo": "Ajustes de inventario", "ajuste_anular": "Ajustes de inventario",
+    "inversion_registro": "Inversión inicial", "inversion_anular": "Inversión inicial",
+    "inversion_soporte_quitar": "Inversión inicial", "inversion_aporte": "Inversión inicial",
+    "inversion_socio": "Inversión inicial", "inversion_apertura": "Inversión inicial",
+    "gastos": "Gastos", "gastos_fijos_guardar": "Gastos", "gasto_fijo_pagar": "Gastos", "gasto_anular": "Gastos",
+    "empleado_form": "Nómina", "nomina_nueva": "Nómina", "nomina_anular": "Nómina",
+    "venta_devolucion": "Ventas", "venta_abono": "Cartera", "pedido_cancelar": "Pedidos",
+    "cliente_form": "Clientes", "cliente_archivar": "Clientes",
+    "caja_movimiento": "Caja", "caja_ajuste": "Caja",
+    "usuario_form": "Usuarios", "configuracion": "Configuración",
+    "ruta_form": "Rutas", "ruta_clientes": "Rutas",
+}
+
+
+def avisar_cambio(modulo, titulo, texto="", url=None, usuario=None):
+    """Mensaje para todos los usuarios (el que hizo el cambio no lo recibe como pendiente)."""
+    u = usuario or current_user
+    db.session.add(Mensaje(tipo="cambio", para="todos", titulo=f"{modulo} · {titulo}"[:160],
+                           texto=(f"Hecho por {u.nombre}" + (f"\n{texto}" if texto else ""))[:600],
+                           url=(url or None) and url[:200], autor_id=u.id))
+
+
+@app.before_request
+def _contar_flashes():
+    g.flashes_antes = len(session.get("_flashes", []))
+
+
+@app.after_request
+def _aviso_cambios(resp):
+    try:
+        if (request.method != "POST" or request.endpoint not in AVISOS_CAMBIOS or not current_user.is_authenticated
+                or resp.status_code not in (301, 302, 303) or g.get("sin_aviso")):
+            return resp
+        nuevos = session.get("_flashes", [])[g.get("flashes_antes", 0):]
+        if any(cat == "err" for cat, _ in nuevos):
+            return resp
+        oks = [msg for cat, msg in nuevos if cat == "ok"]
+        titulo = (oks[0].split(" Busca arriba")[0] if oks else f"{current_user.nombre} hizo un cambio")
+        texto = "\n".join(x for x in [g.get("aviso_texto") or "", *oks[1:]] if x)
+        destino = resp.location or ""
+        if destino.startswith("http"):
+            destino = "/" + destino.split("/", 3)[-1] if destino.count("/") >= 3 else ""
+        destino = re.sub(r"^(/productos/\d+)/editar.*$", r"\1", destino)   # el aviso abre la ficha, no la edición
+        avisar_cambio(AVISOS_CAMBIOS[request.endpoint], titulo, texto, destino or None)
+        db.session.commit()
+    except Exception:          # un aviso nunca debe tumbar la acción que ya se guardó
+        db.session.rollback()
+    return resp
+
+
+@app.context_processor
+def contexto():
+    cfg = config()
+    extra = {"cfg": cfg, "csrf_token": csrf_token, "STATIC_V": STATIC_V, "pesos": pesos, "cant": cant,
+             "ROLES": ROLES, "LISTAS_PRECIO": LISTAS_PRECIO, "TIPOS_MEDIO": TIPOS_MEDIO,
+             "EMPRESA": g.get("empresa"), "SOPORTE": g.get("soporte"), "tema_css": tema_css(cfg)}
+    if current_user.is_authenticated and empresa_id_actual() is not None:
+        extra["TURNO"] = turno_abierto()
+        extra["PEDIDOS_PEND"] = Pedido.query.filter_by(estado="pendiente").count()
+        extra["MENSAJES_PEND"] = mensajes_sin_leer(current_user).count()
+        extra["IMPRIMIR_AUTO"] = session.pop("imprimir", None)
+        extra["CAJON_AUTO"] = session.pop("abrir_cajon", None)
+        if cfg.fe_activa and current_user.puede("cajero"):
+            extra["FE_PEND"] = facturacion.pendientes(cfg).count()
+    return extra
+
+
+def _hex(c, defecto):
+    c = (c or "").strip()
+    return c.lower() if re.fullmatch(r"#[0-9a-fA-F]{6}", c) else defecto
+
+
+def _mezcla(c, otro, t):
+    a = [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(otro[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+def _texto_sobre(c):
+    r, g_, b = (int(c[i:i + 2], 16) for i in (1, 3, 5))
+    return "#111111" if (0.299 * r + 0.587 * g_ + 0.114 * b) > 160 else "#ffffff"
+
+
+def tema_css(cfg):
+    """Variables CSS con los colores de la marca de la empresa (Configuración → Colores)."""
+    acc = _hex(getattr(cfg, "color_acento", None), "#d7141a")
+    nav = _hex(getattr(cfg, "color_nav", None), "#121212")
+    return (f":root{{--accent:{acc};--accent-dark:{_mezcla(acc, '#000000', .15)};--accent-ink:{_texto_sobre(acc)};"
+            f"--accent-soft:{_mezcla(acc, '#ffffff', .88)};--link:{_mezcla(acc, '#000000', .2)};"
+            f"--nav:{nav};--nav-2:{_mezcla(nav, '#ffffff', .1)};--theme:{nav}}}"
+            + (".hero .emblema,.s-hero .marca{border-radius:50%}" if getattr(cfg, "logo_redondo", True) is not False else ""))
+
+
+@app.template_filter("pesos")
+def f_pesos(v):
+    return pesos(v)
+
+
+@app.template_filter("frases")
+def f_frases(texto):
+    """Parte el mensaje del recibo en frases, una por línea («¡Gracias por tu compra!» queda sola)."""
+    return [x.strip() for x in re.split(r"(?<=[.!?])\s+", texto or "") if x.strip()]
+
+
+@app.template_filter("cant")
+def f_cant(v):
+    return cant(v)
+
+
+@app.template_filter("fh")
+def f_fh(d):
+    return d.strftime("%d/%m/%Y %I:%M %p").replace("AM", "a. m.").replace("PM", "p. m.") if d else ""
+
+
+@app.template_filter("f")
+def f_f(d):
+    return d.strftime("%d/%m/%Y") if d else ""
+
+
+@app.errorhandler(404)
+def no_encontrado(e):
+    return render_template("error.html", titulo="No encontrado", msg="Esa página no existe."), 404
+
+
+@app.errorhandler(413)
+def muy_grande(e):
+    flash("El archivo es muy pesado (máximo 8 MB).", "err")
+    return redirect(request.referrer or url_for("login"))
+
+
+@app.errorhandler(500)
+def error_500(e):
+    db.session.rollback()
+    return render_template("error.html", titulo="Algo falló", msg="Ocurrió un error inesperado. Intenta de nuevo."), 500
+
+
+# ================================================================ arranque
+with app.app_context():
+    # Render arranca varios procesos a la vez: un candado evita crear dos veces los datos iniciales
+    es_pg = db.engine.dialect.name == "postgresql"
+    if es_pg:
+        db.session.execute(db.text("SELECT pg_advisory_lock(7310516)"))
+    db.create_all()
+    migrar()
+    semilla()
+    # Usuario SoftGest (superadmin): crea y administra las empresas desde /softgest
+    if not Usuario.query.filter_by(rol="superadmin").execution_options(todas_empresas=True).first():
+        clave = os.getenv("SUPERADMIN_PASSWORD") or os.getenv("ADMIN_PASSWORD")
+        if clave:
+            u = Usuario(usuario=(os.getenv("SUPERADMIN_USER") or "softgest").strip().lower(), nombre="SoftGest",
+                        rol="superadmin")
+            u.set_password(clave)
+            db.session.add(u)
+            db.session.commit()
+            print("Usuario SoftGest (superadmin) creado.", flush=True)
+        else:
+            print("AVISO: define SUPERADMIN_PASSWORD para crear el usuario SoftGest.", flush=True)
+    if es_pg:
+        db.session.execute(db.text("SELECT pg_advisory_unlock(7310516)"))
+        db.session.commit()
+
+
+@app.route("/salud")
+def salud():
+    """Respuesta liviana para despertar la app (la usa la página de entrada de softgestapps.com)."""
+    r = jsonify(ok=True)
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+# ================================================================ archivos
+@app.route("/logo")
+@app.route("/e/<slug>/logo")
+def logo():
+    cfg = config()
+    if cfg.logo:
+        r = send_file(BytesIO(cfg.logo), mimetype=cfg.logo_mime or "image/png")
+        r.headers["Cache-Control"] = "public, max-age=2592000"
+        return r
+    # Sin logo propio en Configuración: logo de MotoControl (SoftGest).
+    # ?f=c -> versión cuadrada (para los espacios redondos: menú, login, tienda).
+    archivo = "logo-cuadrado.png" if request.args.get("f") == "c" else "logo.png"
+    return redirect(url_for("static", filename=archivo, v=STATIC_V))
+
+
+_LOGO_RECIBO = {}
+
+
+def logo_gris(datos):
+    """Logo para impresora térmica: blanco y negro puro (1 bit) al tamaño exacto de impresión (48 mm a 203 dpi
+    = 384 puntos). La térmica no imprime grises, así que se entrega ya en trazo limpio: si el logo es oscuro
+    se invierte (fondo blanco, letras y contornos negros)."""
+    from PIL import Image, ImageOps, ImageStat
+    im = Image.open(BytesIO(datos)).convert("RGBA")
+    mascara = im.getchannel("A").point(lambda a: 255 if a > 20 else 0)
+    fondo = Image.new("RGBA", im.size, "white")
+    fondo.alpha_composite(im)
+    g = ImageOps.autocontrast(fondo.convert("L"), cutoff=1)
+    if ImageStat.Stat(g, mascara).mean[0] < 120:      # logo mayormente oscuro
+        g = ImageOps.autocontrast(ImageOps.invert(g), cutoff=1)
+    g = Image.composite(g, Image.new("L", g.size, 255), mascara)
+    ancho = 384
+    g = g.resize((ancho, max(1, round(ancho * g.height / g.width))), Image.LANCZOS)
+    bn = g.point(lambda v: 0 if v < 150 else 255).convert("1", dither=Image.Dither.NONE)
+    out = BytesIO()
+    bn.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+@app.route("/logo/recibo")
+@app.route("/e/<slug>/logo/recibo")
+def logo_recibo():
+    cfg = config()
+    if cfg.logo:
+        clave = (empresa_id_actual(), cfg.logo_v or 0)
+        if clave not in _LOGO_RECIBO:
+            try:
+                if len(_LOGO_RECIBO) > 30:
+                    _LOGO_RECIBO.clear()
+                _LOGO_RECIBO[clave] = logo_gris(cfg.logo)
+            except Exception:
+                return redirect(url_for("logo", v=cfg.logo_v))
+        r = send_file(BytesIO(_LOGO_RECIBO[clave]), mimetype="image/png")
+        r.headers["Cache-Control"] = "public, max-age=2592000"
+        return r
+    return redirect(url_for("static", filename="logo-recibo.png", v=STATIC_V))
+
+
+@app.route("/e/<slug>/img/p/<int:pid>")
+def img_producto(pid):
+    p = db.session.get(Producto, pid)
+    if p is None or not p.imagen:
+        return redirect(url_for("static", filename="sin-foto.svg"))
+    r = send_file(BytesIO(p.imagen), mimetype=p.imagen_mime or "image/jpeg")
+    r.headers["Cache-Control"] = "public, max-age=2592000"
+    return r
+
+
+# ================================================================== login
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if current_user.is_authenticated:
+        return redirect(url_for("inicio_usuario"))
+    if request.args.get("a"):   # /login?a=sebissa → pantalla con el logo y colores de ese almacén
+        emp = _empresa_por_slug(request.args.get("a"))
+        if emp:
+            g.empresa = emp
+            set_empresa(emp.id)
+    sin_usuarios = Usuario.query.execution_options(todas_empresas=True).first() is None
+    if request.method == "POST":
+        if not limitar("login:" + ip(), 10, 600):
+            flash("Demasiados intentos. Espera unos minutos.", "err")
+            return redirect(url_for("login"))
+        u = (Usuario.query.filter_by(usuario=(request.form.get("usuario") or "").strip().lower())
+             .execution_options(todas_empresas=True).first())
+        if u and u.activo and u.check_password(request.form.get("clave") or ""):
+            if u.rol != "superadmin" and u.empresa is None:
+                flash("Ese usuario no tiene empresa asignada. Comunícate con SoftGest.", "err")
+                return redirect(url_for("login"))
+            set_empresa(None)
+            login_user(u, remember=bool(request.form.get("recordar")))
+            session.permanent = True
+            u.ultimo_ingreso = ahora()
+            db.session.commit()
+            return redirect(request.args.get("next") if (request.args.get("next") or "").startswith("/") else url_for("inicio_usuario"))
+        flash("Usuario o clave incorrectos.", "err")
+    return render_template("login.html", sin_usuarios=sin_usuarios)
+
+
+@app.route("/logout")
+def logout():
+    session.pop("soporte_empresa", None)
+    logout_user()
+    return redirect(url_for("login"))
+
+
+@app.route("/bloqueado")
+@login_required
+def bloqueado():
+    emp = current_user.empresa
+    if not emp or not emp.bloqueada:
+        return redirect(url_for("inicio_usuario"))
+    return render_template("bloqueado.html", emp=emp, wa=wa_activar(emp))
+
+
+def wa_activar(emp):
+    num = os.getenv("SOFTGEST_WHATSAPP", "")
+    if not num:
+        return ""
+    return wa_link(num, f"Hola SoftGest, quiero activar MotoControl para {emp.nombre}.")
+
+
+@app.route("/inicio")
+@login_required
+def inicio_usuario():
+    if current_user.rol == "superadmin" and g.get("empresa") is None:
+        return redirect(url_for("sg_panel"))
+    if current_user.es_admin:
+        return redirect(url_for("panel"))
+    if current_user.rol == "bodega":
+        return redirect(url_for("productos"))
+    if current_user.rol == "preventista":
+        return redirect(url_for("mi_ruta"))
+    return redirect(url_for("pos"))
+
+
+@app.route("/cuenta", methods=["GET", "POST"])
+@login_required
+def cuenta():
+    if request.method == "POST":
+        if not current_user.check_password(request.form.get("actual") or ""):
+            flash("La clave actual no es correcta.", "err")
+        elif len(request.form.get("nueva") or "") < 6:
+            flash("La nueva clave debe tener al menos 6 caracteres.", "err")
+        elif request.form.get("nueva") != request.form.get("repite"):
+            flash("Las claves nuevas no coinciden.", "err")
+        else:
+            current_user.set_password(request.form["nueva"])
+            db.session.commit()
+            flash("Clave actualizada.", "ok")
+            return redirect(url_for("inicio_usuario"))
+    return render_template("cuenta.html")
+
+
+# ================================================================== panel
+@app.route("/panel")
+@requiere("admin")
+def panel():
+    hoy = ahora().date()
+    r_hoy = rpt.resumen(hoy, hoy)
+    r_mes = rpt.resumen(hoy.replace(day=1), hoy)
+    r_30 = rpt.resumen(hoy - timedelta(days=29), hoy)
+    prods = Producto.query.filter_by(activo=True).all()
+    bajos = sorted([p for p in prods if p.bajo_minimo], key=lambda p: p.stock - p.stock_minimo)[:12]
+    valor_inv = sum(p.valor_inventario for p in prods)
+    cartera = sum(v.saldo for v in Venta.query.filter_by(estado="credito").all())
+    por_pagar = sum(c.saldo for c in Compra.query.filter(Compra.anulada.is_(False), Compra.pagado < Compra.total).all())
+    turno = turno_abierto()
+    caja = resumen_turno(turno) if turno else None
+    pedidos = Pedido.query.filter_by(estado="pendiente").order_by(Pedido.fecha.desc()).limit(6).all()
+    top = rpt.top_productos(hoy - timedelta(days=29), hoy, 8)
+    serie30 = [(d.strftime("%d/%m"), round(v), round(u)) for d, v, u in r_30["serie"]]
+    tope = facturacion.tope_anual(config())
+    fijos_pend = [x for x in invmod.fijos_del_mes() if not x["pago"] and x["atraso"] >= -5]
+    return render_template("panel.html", tope=tope, fijos_pend=fijos_pend, serie30=serie30, hoy=hoy, r_hoy=r_hoy, r_mes=r_mes, r_30=r_30, bajos=bajos, valor_inv=valor_inv,
+                           cartera=cartera, por_pagar=por_pagar, turno=turno, caja=caja, pedidos=pedidos, top=top,
+                           num_prods=len(prods), num_bajos=sum(1 for p in prods if p.bajo_minimo))
+
+
+# ===================================================================== POS
+def producto_json(p, reservado=None, ver_costo=False):
+    d = {"id": p.id, "codigo": p.codigo, "interno": p.codigo_interno or "", "barras": p.codigo_barras or "", "nombre": p.nombre,
+         "marca": p.marca or "", "compat": p.compatibilidad or "", "ubicacion": p.ubicacion or "",
+         "equiv": ", ".join(p.lista_equivalencias),
+         "unidad": p.unidad, "stock": p.stock, "reservado": (reservado or {}).get(p.id, 0), "virtual": bool(p.virtual),
+         "detal": p.precio_detal, "mayor": p.precio_mayor or p.precio_detal, "taller": p.precio_taller or p.precio_detal,
+         "iva": p.iva_pct, "img": url_for("img_producto", pid=p.id, v=p.imagen_v) if p.imagen_v else ""}
+    if ver_costo:
+        d["costo"] = round(p.costo_ref)
+        d["ultimo"] = round(p.ultimo_costo or p.costo_promedio or 0)
+    return d
+
+
+def buscar_productos(q, limite=30, solo_activos=True):
+    query = Producto.query
+    if solo_activos:
+        query = query.filter(Producto.activo.is_(True))
+    q = (q or "").strip()
+    if q:
+        exacto = Producto.query.filter(or_(Producto.codigo_interno == q, Producto.codigo.ilike(q), Producto.codigo_barras == q),
+                                       Producto.activo.is_(True)).first()
+        for palabra in normalizar(q).split()[:6]:
+            query = query.filter(Producto.busqueda.like(f"%{palabra}%"))
+        res = query.order_by(Producto.nombre).limit(limite).all()
+        if exacto and exacto not in res:
+            res.insert(0, exacto)
+        elif exacto:
+            res.remove(exacto)
+            res.insert(0, exacto)
+        return res
+    return query.order_by(Producto.nombre).limit(limite).all()
+
+
+@app.route("/pos")
+@requiere("cajero")
+def pos():
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden, MedioPago.id).all()
+    precarga = None
+    if request.args.get("cotizacion"):
+        c = db.session.get(Cotizacion, int(request.args["cotizacion"]))
+        if c and c.estado == "abierta":
+            precarga = {"tipo": "cotizacion", "id": c.id, "folio": c.folio, "lista": c.lista,
+                        "descuento": c.descuento, "nota": c.nota or "",
+                        "cliente": cliente_json(c.cliente) if c.cliente else None,
+                        "cliente_nombre": c.cliente_nombre or "", "cliente_tel": c.cliente_tel or "",
+                        "items": [{"producto": producto_json(it.producto, ver_costo=current_user.ve_costos),
+                                   "cantidad": it.cantidad, "precio": it.precio} for it in c.items if it.producto.activo]}
+    elif request.args.get("pedido"):
+        ped = db.session.get(Pedido, int(request.args["pedido"]))
+        if ped and ped.estado == "pendiente":
+            cli = ped.cliente or (Cliente.query.filter(Cliente.telefono.ilike(f"%{ped.telefono[-10:]}%")).first()
+                                  if ped.telefono else None)
+            etiqueta = (f"Preventa {ped.folio} · {ped.vendedor.nombre}" if ped.es_preventa and ped.vendedor
+                        else f"Pedido web {ped.folio}")
+            precarga = {"tipo": "pedido", "id": ped.id, "folio": ped.folio, "lista": ped.lista or "detal", "descuento": 0,
+                        "nota": etiqueta + (f" · {ped.nota}" if ped.nota else ""),
+                        "cliente": cliente_json(cli) if cli else None, "cliente_nombre": ped.nombre,
+                        "cliente_tel": ped.telefono, "cliente_doc": ped.documento or "",
+                        "items": [{"producto": producto_json(it.producto, ver_costo=current_user.ve_costos),
+                                   "cantidad": it.cantidad, "precio": it.precio} for it in ped.items]}
+    return render_template("pos.html", medios=medios, turno=turno_abierto(), precarga=precarga,
+                           destacados=[producto_json(p, ver_costo=current_user.ve_costos) for p in
+                                       Producto.query.filter_by(activo=True, destacado=True).limit(12).all()])
+
+
+@app.route("/api/productos")
+@login_required
+def api_productos():
+    res = buscar_productos(request.args.get("q"), 30, solo_activos=not request.args.get("todos"))
+    reservado = reservado_por_producto()
+    return jsonify([producto_json(p, reservado, current_user.ve_costos) for p in res])
+
+
+def cliente_json(c):
+    return {"id": c.id, "nombre": c.nombre, "documento": c.documento or "", "telefono": c.telefono or "",
+            "lista": c.lista, "cupo": c.cupo, "saldo": saldo_cliente(c)}
+
+
+@app.route("/api/clientes")
+@login_required
+def api_clientes():
+    q = (request.args.get("q") or "").strip()
+    query = Cliente.query.filter_by(activo=True)
+    if q:
+        like = f"%{q}%"
+        query = query.filter(or_(Cliente.nombre.ilike(like), Cliente.documento.ilike(like), Cliente.telefono.ilike(like)))
+    return jsonify([cliente_json(c) for c in query.order_by(Cliente.nombre).limit(15).all()])
+
+
+@app.route("/api/clientes", methods=["POST"])
+@requiere("cajero")
+def api_cliente_nuevo():
+    d = request.get_json(silent=True) or {}
+    nombre = (d.get("nombre") or "").strip()
+    if len(nombre) < 2:
+        return jsonify(ok=False, errores=["Escribe el nombre del cliente."]), 400
+    doc = (d.get("documento") or "").strip()[:30] or None
+    if doc and Cliente.query.filter_by(documento=doc).first():
+        return jsonify(ok=False, errores=["Ya existe un cliente con ese documento."]), 400
+    c = Cliente(nombre=nombre[:140], documento=doc, telefono=(d.get("telefono") or "").strip()[:40] or None,
+                lista=d.get("lista") if d.get("lista") in LISTAS_PRECIO else "detal")
+    db.session.add(c)
+    db.session.commit()
+    return jsonify(ok=True, cliente=cliente_json(c))
+
+
+@app.route("/pos/venta", methods=["POST"])
+@requiere("cajero")
+def pos_venta():
+    d = request.get_json(silent=True) or {}
+    cliente = db.session.get(Cliente, int(d["cliente_id"])) if d.get("cliente_id") else None
+    pedido = db.session.get(Pedido, int(d["pedido_id"])) if d.get("pedido_id") else None
+    if pedido and pedido.estado != "pendiente":
+        return jsonify(ok=False, errores=["Ese pedido web ya fue confirmado o cancelado."]), 400
+    cot = db.session.get(Cotizacion, int(d["cotizacion_id"])) if d.get("cotizacion_id") else None
+    try:
+        v = registrar_venta(current_user, d.get("items"), d.get("pagos"), cliente=cliente,
+                            cliente_nombre=d.get("cliente_nombre", ""), cliente_doc=d.get("cliente_doc", ""),
+                            cliente_tel=d.get("cliente_tel", ""), lista=d.get("lista", "detal"),
+                            descuento=n(d.get("descuento")), credito=bool(d.get("credito")), nota=d.get("nota", ""),
+                            pedido=pedido, cotizacion=cot if cot and cot.estado == "abierta" else None)
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, errores=e.errores), 400
+    if v.credito and (v.saldo or 0) > 0.5:
+        try:   # aviso para los demás: venta que queda en cartera
+            pagado = (v.total or 0) - (v.saldo or 0)
+            avisar_cambio("Cartera", f"Venta a crédito {v.folio} a {v.cliente_nombre or 'cliente'} por {pesos(v.total)}",
+                          f"Quedó a crédito: {pesos(v.saldo)}" + (f" · abonó {pesos(pagado)} al comprar" if pagado > 0.5 else "")
+                          + (f" · vence el {v.vence.strftime('%d/%m/%Y')}" if v.vence else "")
+                          + "\n" + "\n".join(f"{cant(it.cantidad)} × {it.nombre[:50]}" for it in v.items[:10]),
+                          url_for("venta_detalle", vid=v.id))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+    return jsonify(ok=True, id=v.id, folio=v.folio, total=v.total, cambio=v.cambio, saldo=v.saldo,
+                   ticket=url_for("venta_ticket", vid=v.id), detalle=url_for("venta_detalle", vid=v.id),
+                   whatsapp=wa_link(v.cliente_tel, texto_recibo(v)) if v.cliente_tel else "")
+
+
+@app.route("/pos/cotizacion", methods=["POST"])
+@requiere("cajero")
+def pos_cotizacion():
+    d = request.get_json(silent=True) or {}
+    cliente = db.session.get(Cliente, int(d["cliente_id"])) if d.get("cliente_id") else None
+    try:
+        c = guardar_cotizacion(current_user, d.get("items"), cliente, d.get("cliente_nombre", ""),
+                               d.get("cliente_tel", ""), d.get("lista", "detal"), n(d.get("descuento")),
+                               d.get("nota", ""))
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, errores=e.errores), 400
+    return jsonify(ok=True, url=url_for("cotizacion_detalle", cid=c.id))
+
+
+def texto_recibo(v):
+    cfg = config()
+    lineas = [f"*{cfg.nombre}* · Recibo {v.folio}", f"{v.fecha:%d/%m/%Y %I:%M %p}", ""]
+    for it in v.items:
+        lineas.append(f"{cant(it.cantidad)} × {it.nombre} — {pesos(it.total)}")
+    if v.descuento:
+        lineas.append(f"Descuento: -{pesos(v.descuento)}")
+    lineas += ["", f"*Total: {pesos(v.total)}*"]
+    if v.saldo:
+        lineas.append(f"Saldo pendiente: {pesos(v.saldo)}")
+    lineas += ["", "Ver recibo: " + url_for("recibo_publico", token=v.token, _external=True)]
+    return "\n".join(lineas)
+
+
+# ================================================================= ventas
+@app.route("/ventas")
+@requiere("cajero")
+def ventas():
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    q = Venta.query.filter(Venta.fecha >= ini, Venta.fecha < fin)
+    estado = request.args.get("estado")
+    if estado in ("pagada", "credito", "anulada"):
+        q = q.filter(Venta.estado == estado)
+    if request.args.get("origen") in ("pos", "tienda"):
+        q = q.filter(Venta.origen == request.args["origen"])
+    texto = (request.args.get("q") or "").strip()
+    if texto:
+        num = "".join(ch for ch in texto if ch.isdigit())
+        conds = [Venta.cliente_nombre.ilike(f"%{texto}%"), Venta.cliente_doc.ilike(f"%{texto}%")]
+        if num:
+            conds.append(Venta.numero == int(num))
+        q = q.filter(or_(*conds))
+    lista = q.order_by(Venta.fecha.desc()).limit(500).all()
+    validas = [v for v in lista if not v.anulada]
+    return render_template("ventas.html", ventas=lista, desde=desde, hasta=hasta,
+                           total=sum(v.neto for v in validas), ganancia=sum(v.ganancia for v in validas))
+
+
+@app.route("/ventas/<int:vid>")
+@requiere("cajero")
+def venta_detalle(vid):
+    v = get_or_404(Venta, vid)
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    return render_template("venta_detalle.html", v=v, medios=medios, turno=turno_abierto(),
+                           fe_lineas=facturacion.lineas_factura(v), FE_URL=config().fe_url or facturacion.URL_DIAN,
+                           CONSUMIDOR_FINAL=facturacion.CONSUMIDOR_FINAL,
+                           wa=wa_link(v.cliente_tel, texto_recibo(v)),
+                           devs=[(d, json.loads(d.detalle or "[]")) for d in v.devoluciones])
+
+
+# ============================================ factura electrónica (facturador gratuito DIAN)
+@app.route("/facturacion-dian")
+@requiere("cajero")
+def facturacion_dian():
+    cfg = config()
+    pend = facturacion.pendientes(cfg).order_by(Venta.fecha).limit(500).all()
+    hechas = (Venta.query.filter(Venta.fe_numero.isnot(None), Venta.fe_numero != "")
+              .order_by(Venta.fe_fecha.desc()).limit(60).all())
+    nc_pend = Venta.query.filter(Venta.estado == "anulada", Venta.fe_numero.isnot(None), Venta.fe_numero != "",
+                                 db.or_(Venta.fe_nota_credito.is_(None), Venta.fe_nota_credito == "")).all()
+    tope = facturacion.tope_anual(cfg) if current_user.puede("admin") else None
+    return render_template("facturacion_dian.html", pend=pend, hechas=hechas, nc_pend=nc_pend, tope=tope,
+                           FE_URL=cfg.fe_url or facturacion.URL_DIAN)
+
+
+@app.route("/ventas/<int:vid>/factura-dian", methods=["POST"])
+@requiere("cajero")
+def venta_factura_dian(vid):
+    v = get_or_404(Venta, vid)
+    f = request.form
+    numero = re.sub(r"\s+", "", (f.get("fe_numero") or "")).upper()[:40]
+    cufe = re.sub(r"\s+", "", (f.get("fe_cufe") or "")).lower()[:120]
+    if f.get("accion") == "quitar":
+        if not current_user.puede("admin"):
+            abort(403)
+        v.fe_numero = v.fe_cufe = v.fe_fecha = v.fe_por_id = None
+        db.session.commit()
+        flash("Se quitó el registro de la factura electrónica de esta venta.", "ok")
+        return redirect(url_for("venta_detalle", vid=vid))
+    if f.get("accion") == "nota_credito":
+        v.fe_nota_credito = numero or None
+        db.session.commit()
+        flash("Nota crédito registrada." if numero else "Se quitó la nota crédito.", "ok")
+        return redirect(url_for("venta_detalle", vid=vid))
+    if not numero:
+        flash("Escribe el número de la factura que te dio la DIAN (ej. FE1234).", "err")
+    elif Venta.query.filter(Venta.fe_numero == numero, Venta.id != v.id).first():
+        otra = Venta.query.filter(Venta.fe_numero == numero, Venta.id != v.id).first()
+        flash(f"La factura {numero} ya está registrada en la venta {otra.folio}.", "err")
+    elif cufe and not re.fullmatch(r"[0-9a-f]{40,120}", cufe):
+        flash("El CUFE no se ve bien: son letras (a-f) y números, normalmente 96 caracteres. Cópialo completo.", "err")
+    else:
+        if v.fe_numero and v.fe_numero != numero and not current_user.puede("admin"):
+            abort(403)
+        v.fe_numero, v.fe_cufe = numero, cufe or None
+        v.fe_fecha, v.fe_por_id = ahora(), current_user.id
+        db.session.commit()
+        flash(f"Venta {v.folio} marcada como facturada en la DIAN ({numero}).", "ok")
+        if f.get("volver") == "lista":
+            return redirect(url_for("facturacion_dian"))
+    return redirect(url_for("venta_detalle", vid=vid))
+
+
+@app.route("/ventas/<int:vid>/ticket")
+@requiere("cajero")
+def venta_ticket(vid):
+    v = get_or_404(Venta, vid)
+    return render_template("ticket.html", v=v, publico=False, auto=request.args.get("imprimir") == "1")
+
+
+@app.route("/ventas/<int:vid>/anulacion")
+@requiere("cajero")
+def venta_anulacion_ticket(vid):
+    v = get_or_404(Venta, vid)
+    if not v.anulada:
+        flash("Esa venta no está anulada.", "err")
+        return redirect(url_for("venta_detalle", vid=vid))
+    return render_template("ticket_anulacion.html", v=v, auto=request.args.get("imprimir") == "1")
+
+
+@app.route("/r/<token>")
+def recibo_publico(token):
+    v = Venta.query.filter_by(token=token).execution_options(todas_empresas=True).first_or_404()
+    _activar_empresa(v.empresa_id)
+    return render_template("ticket.html", v=v, publico=True, auto=False)
+
+
+def _activar_empresa(eid):
+    """Para enlaces públicos con token (recibo, pedido, socios): trabaja con la empresa dueña del documento."""
+    emp = db.session.get(Empresa, eid)
+    if emp is None:
+        abort(404)
+    g.empresa = emp
+    set_empresa(emp.id)
+    return emp
+
+
+@app.route("/ventas/<int:vid>/abono", methods=["POST"])
+@requiere("cajero")
+def venta_abono(vid):
+    v = get_or_404(Venta, vid)
+    medio = db.session.get(MedioPago, int(request.form.get("medio_id") or 0))
+    try:
+        if medio is None:
+            raise ErrorNegocio("Elige el medio de pago.")
+        valor = n(request.form.get("valor"))
+        registrar_abono(v, current_user, valor, medio, request.form.get("referencia"))
+        db.session.commit()
+        flash(f"Abono de {pesos(valor)} a la venta {v.folio} ({v.cliente_nombre or 'cliente'}) registrado.", "ok")
+        g.aviso_texto = (f"Medio: {medio.nombre}" + (f" · ref. {request.form.get('referencia')}" if request.form.get("referencia") else "")
+                         + (f"\nSaldo pendiente: {pesos(v.saldo)}" if (v.saldo or 0) > 0.5 else "\nLa venta quedó pagada."))
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(request.form.get("volver") or url_for("venta_detalle", vid=vid))
+
+
+@app.route("/ventas/<int:vid>/anular", methods=["POST"])
+@requiere("cajero")
+def venta_anular(vid):
+    v = get_or_404(Venta, vid)
+    try:
+        efectivo = sum(p.valor for p in v.pagos if not p.anulado and p.medio and p.medio.tipo == "efectivo")
+        anular_venta(v, current_user, request.form.get("motivo"))
+        db.session.commit()
+        msg = f"Venta {v.folio} anulada: el inventario y la caja quedaron corregidos."
+        if efectivo > 0:
+            msg += f" Devuelve {pesos(efectivo)} en efectivo del cajón."
+        flash(msg, "ok")
+        # se imprime el comprobante de anulación; al imprimir, el driver abre el cajón
+        session["imprimir"] = url_for("venta_anulacion_ticket", vid=v.id)
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("venta_detalle", vid=vid))
+
+
+@app.route("/ventas/<int:vid>/devolucion", methods=["POST"])
+@requiere("cajero")
+def venta_devolucion(vid):
+    v = get_or_404(Venta, vid)
+    cantidades = {}
+    for it in v.items:
+        q = n(request.form.get(f"dev_{it.id}"))
+        if q > 0:
+            cantidades[it.id] = q
+    medio = db.session.get(MedioPago, int(request.form.get("medio_id") or 0))
+    try:
+        if medio is None:
+            raise ErrorNegocio("Elige cómo se devuelve el dinero.")
+        d = devolver(v, current_user, cantidades, medio, request.form.get("motivo"))
+        db.session.commit()
+        msg = f"Devolución registrada por {pesos(d.valor)}."
+        if d.reembolso:
+            msg += f" Se le devuelven {pesos(d.reembolso)} en {medio.nombre}."
+            if medio.tipo == "efectivo":
+                session["abrir_cajon"] = True   # se abre el cajón para sacar el reembolso
+        flash(msg, "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("venta_detalle", vid=vid))
+
+
+@app.route("/cartera")
+@requiere("cajero")
+def cartera():
+    vs = Venta.query.filter_by(estado="credito").order_by(Venta.fecha).all()
+    hoy = ahora().date()
+    por_cliente = defaultdict(lambda: {"saldo": 0, "ventas": [], "vencido": 0})
+    for v in vs:
+        k = v.cliente_id or 0
+        d = por_cliente[k]
+        d["cliente"] = v.cliente
+        d["nombre"] = v.cliente_nombre
+        d["saldo"] += v.saldo
+        d["ventas"].append(v)
+        if v.vence and v.vence < hoy:
+            d["vencido"] += v.saldo
+    filas = sorted(por_cliente.values(), key=lambda d: -d["saldo"])
+    for d in filas:
+        c = d.get("cliente")
+        d["wa"] = wa_link(c.telefono if c else "", f"Hola {d['nombre']}, te saluda {config().nombre}. "
+                          f"Te recordamos que tienes un saldo pendiente de {pesos(d['saldo'])}. ¡Gracias!") if c and c.telefono else ""
+    return render_template("cartera.html", filas=filas, total=sum(d["saldo"] for d in filas),
+                           vencido=sum(d["vencido"] for d in filas), hoy=hoy)
+
+
+# =================================================================== caja
+DENOMINACIONES = [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50]
+
+
+@app.route("/caja")
+@requiere("cajero")
+def caja():
+    t = turno_abierto()
+    r = resumen_turno(t) if t else None
+    ultimo = Turno.query.filter_by(estado="cerrado").order_by(Turno.id.desc()).first()
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    proveedores = Proveedor.query.filter_by(activo=True).order_by(Proveedor.nombre).all()
+    compras_pend = [c for c in Compra.query.filter(Compra.anulada.is_(False)).order_by(Compra.fecha).all() if c.saldo > 0.5]
+    return render_template("caja.html", t=t, r=r, ultimo=ultimo, medios=medios, denominaciones=DENOMINACIONES,
+                           proveedores=proveedores, compras_pend=compras_pend, cats_menor=CATEGORIAS_CAJA_MENOR)
+
+
+@app.route("/caja/abrir", methods=["POST"])
+@requiere("cajero")
+def caja_abrir():
+    try:
+        abrir_turno(current_user, n(request.form.get("base")), request.form.get("nota"))
+        db.session.commit()
+        flash("Caja abierta. ¡Buenas ventas!", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(request.form.get("volver") or url_for("caja"))
+
+
+@app.route("/caja/movimiento", methods=["POST"])
+@requiere("cajero")
+def caja_movimiento():
+    f = request.form
+    tipo = f.get("tipo")
+    medio = db.session.get(MedioPago, int(f.get("medio_id") or 0))
+    concepto = (f.get("concepto") or "").strip()
+    vale = None
+    try:
+        if tipo not in ("ingreso", "egreso"):
+            raise ErrorNegocio("Elige si es entrada o salida de dinero.")
+        if medio is None:
+            raise ErrorNegocio("Elige el medio.")
+        valor = n(f.get("valor"))
+        if tipo == "ingreso":
+            if len(concepto) < 3:
+                raise ErrorNegocio("Escribe el concepto (ej. base extra, préstamo del dueño).")
+            mov_caja("ingreso", valor, medio, concepto, "manual", None, current_user.id)
+        else:
+            prov = db.session.get(Proveedor, int(f.get("proveedor_id") or 0)) if (f.get("proveedor_id") or "").isdigit() else None
+            compra = db.session.get(Compra, int(f.get("compra_id") or 0)) if (f.get("compra_id") or "").isdigit() else None
+            if compra and prov and compra.proveedor_id != prov.id:
+                raise ErrorNegocio("Esa compra es de otro proveedor.")
+            m = services.egreso_caja(current_user, f.get("clase"), valor, medio, concepto, proveedor=prov, compra=compra,
+                                     categoria=f.get("categoria"), beneficiario=f.get("beneficiario"))
+            if m and m.vale:
+                vale = m.id
+        db.session.commit()
+        flash("Movimiento registrado." + (" Imprime el vale y hazlo firmar." if vale else ""), "ok")
+        if vale:
+            return redirect(url_for("caja_vale", mid=vale))
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("caja"))
+
+
+@app.route("/caja/ajuste", methods=["POST"])
+@requiere("admin")
+def caja_ajuste():
+    """Ajuste de caja (solo administrador): saca o mete dinero para corregir la caja (dinero de prueba,
+    faltantes o sobrantes ya revisados). Queda con su motivo en los movimientos y en el cuadre."""
+    f = request.form
+    try:
+        tipo = f.get("tipo")
+        if tipo not in ("ingreso", "egreso"):
+            raise ErrorNegocio("Elige si el ajuste saca o mete dinero.")
+        medio = db.session.get(MedioPago, int(f.get("medio_id") or 0))
+        if medio is None:
+            raise ErrorNegocio("Elige el medio.")
+        motivo = (f.get("motivo") or "").strip()
+        if len(motivo) < 5:
+            raise ErrorNegocio("Escribe el motivo del ajuste (ej. retiro de dinero de prueba).")
+        valor = n(f.get("valor"))
+        mov_caja(tipo, valor, medio, f"Ajuste de caja: {motivo}"[:200], "ajuste", None, current_user.id)
+        db.session.commit()
+        flash(f"Ajuste registrado: {'salen' if tipo == 'egreso' else 'entran'} {pesos(round(valor))} en {medio.nombre}.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("caja"))
+
+
+@app.route("/caja/movimiento/<int:mid>/anular", methods=["POST"])
+@requiere("cajero")
+def caja_mov_anular(mid):
+    """Reversión de un movimiento de caja. El admin y el cajero pueden hacerlo; si no es el
+    admin, queda un aviso en la bandeja de mensajes del administrador."""
+    m = get_or_404(MovCaja, mid)
+    if not current_user.puede("admin") and m.turno and m.turno.usuario_id != current_user.id and not m.turno.abierto:
+        abort(404)
+    try:
+        services.reversar_mov_caja(m, current_user, request.form.get("motivo"))
+        db.session.commit()
+        msg = "Movimiento revertido."
+        if not current_user.puede("admin"):
+            msg += " Se le avisó al administrador."
+        flash(msg, "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(request.form.get("volver") or url_for("caja"))
+
+
+# =============================================================== buzón de mensajes (todos los usuarios)
+@app.route("/mensajes")
+@login_required
+def mensajes():
+    ver = request.args.get("ver", "pendientes")
+    q = mensajes_sin_leer(current_user) if ver == "pendientes" else mensajes_de(current_user)
+    return render_template("mensajes.html", mensajes=q.order_by(Mensaje.fecha.desc()).limit(300).all(), ver=ver,
+                           leido_por=leido_por)
+
+
+@app.route("/mensajes/<int:mid>/leido", methods=["POST"])
+@login_required
+def mensaje_leido(mid):
+    m = mensajes_de(current_user).filter(Mensaje.id == mid).first_or_404()
+    marcar_leido(m, current_user)
+    db.session.commit()
+    return redirect(request.form.get("volver") or url_for("mensajes"))
+
+
+@app.route("/mensajes/leer-todos", methods=["POST"])
+@login_required
+def mensajes_leer_todos():
+    for m in mensajes_sin_leer(current_user).all():
+        marcar_leido(m, current_user)
+    db.session.commit()
+    flash("Bandeja al día.", "ok")
+    return redirect(url_for("mensajes"))
+
+
+# =============================================================== cajón monedero
+@app.route("/cajon")
+@requiere("cajero")
+def cajon():
+    """Página mínima que se manda a la impresora de tickets para que el driver abra el cajón."""
+    return render_template("cajon.html")
+
+
+@app.route("/caja/vale/<int:mid>")
+@requiere("cajero")
+def caja_vale(mid):
+    m = get_or_404(MovCaja, mid)
+    if m.origen != "caja_menor":
+        abort(404)
+    return render_template("vale_caja_menor.html", m=m)
+
+
+@app.route("/caja/egresos")
+@requiere("admin")
+def caja_egresos():
+    """Salidas de caja discriminadas por tipo en un periodo."""
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    clase = request.args.get("clase", "")
+    movs = (MovCaja.query.filter(MovCaja.tipo == "egreso", MovCaja.anulado.is_(False), MovCaja.fecha >= ini,
+                                 MovCaja.fecha < fin).order_by(MovCaja.fecha.desc()).all())
+    totales = {}
+    for m in movs:
+        totales[m.clase] = totales.get(m.clase, 0) + m.valor
+    if clase:
+        movs = [m for m in movs if m.clase == clase]
+    return render_template("caja_egresos.html", movs=movs, totales=sorted(totales.items(), key=lambda kv: -kv[1]),
+                           clase=clase, desde=desde, hasta=hasta)
+
+
+@app.route("/caja/cerrar", methods=["POST"])
+@requiere("cajero")
+def caja_cerrar():
+    t = turno_abierto()
+    if t is None:
+        flash("No hay caja abierta.", "err")
+        return redirect(url_for("caja"))
+    denoms = {}
+    total = 0
+    for d in DENOMINACIONES:
+        q = int(n(request.form.get(f"d_{d}")))
+        if q > 0:
+            denoms[str(d)] = q
+            total += q * d
+    contado = total if denoms else n(request.form.get("contado"))
+    try:
+        cerrar_turno(t, current_user, contado, denoms, request.form.get("nota"))
+        db.session.commit()
+        flash(f"Caja #{t.numero} cerrada.", "ok")
+        session["imprimir"] = url_for("turno_ticket", tid=t.id)   # sale el cuadre impreso (y se abre el cajón)
+        return redirect(url_for("turno_detalle", tid=t.id))
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+        return redirect(url_for("caja"))
+
+
+@app.route("/caja/turnos")
+@requiere("cajero")
+def turnos():
+    q = Turno.query.order_by(Turno.id.desc())
+    if not current_user.puede("admin"):
+        q = q.filter(or_(Turno.usuario_id == current_user.id, Turno.cerrado_por_id == current_user.id))
+    return render_template("turnos.html", turnos=q.limit(120).all())
+
+
+@app.route("/caja/turno/<int:tid>")
+@requiere("cajero")
+def turno_detalle(tid):
+    t = get_or_404(Turno, tid)
+    if not current_user.puede("admin") and current_user.id not in (t.usuario_id, t.cerrado_por_id):
+        abort(404)
+    r = resumen_turno(t)
+    return render_template("turno_detalle.html", t=t, r=r, denoms=json.loads(t.denominaciones or "{}"),
+                           denominaciones=DENOMINACIONES)
+
+
+BILLETES = [d for d in DENOMINACIONES if d >= 2000]
+MONEDAS = [d for d in DENOMINACIONES if d < 2000]
+
+
+@app.route("/caja/turno/<int:tid>/ticket")
+@requiere("cajero")
+def turno_ticket(tid):
+    """Cuadre de caja para la impresora de tickets, con el conteo discriminado por denominación."""
+    t = get_or_404(Turno, tid)
+    if not current_user.puede("admin") and current_user.id not in (t.usuario_id, t.cerrado_por_id):
+        abort(404)
+    r = resumen_turno(t)
+    denoms = json.loads(t.denominaciones or "{}")
+    cuenta = lambda lista: sum(int(denoms.get(str(d), 0)) for d in lista)
+    valor = lambda lista: sum(int(denoms.get(str(d), 0)) * d for d in lista)
+    return render_template("ticket_cuadre.html", t=t, r=r, denoms=denoms, billetes=BILLETES, monedas=MONEDAS,
+                           cant_billetes=cuenta(BILLETES), cant_monedas=cuenta(MONEDAS),
+                           total_billetes=valor(BILLETES), total_monedas=valor(MONEDAS),
+                           esperado=t.efectivo_esperado if t.efectivo_esperado is not None else r["efectivo_esperado"],
+                           ahora=ahora(), auto=request.args.get("imprimir") == "1")
+
+
+# =============================================================== clientes
+@app.route("/clientes")
+@requiere("cajero")
+def clientes():
+    q = (request.args.get("q") or "").strip()
+    query = Cliente.query.filter_by(activo=True)
+    if q:
+        like = f"%{q}%"
+        query = query.filter(or_(Cliente.nombre.ilike(like), Cliente.documento.ilike(like), Cliente.telefono.ilike(like)))
+    lista = query.order_by(Cliente.nombre).limit(300).all()
+    saldos = defaultdict(float)
+    for v in Venta.query.filter_by(estado="credito").all():
+        saldos[v.cliente_id] += v.saldo
+    return render_template("clientes.html", clientes=lista, saldos=saldos, q=q)
+
+
+@app.route("/clientes/nuevo", methods=["GET", "POST"])
+@app.route("/clientes/<int:cid>/editar", methods=["GET", "POST"])
+@requiere("cajero")
+def cliente_form(cid=None):
+    c = get_or_404(Cliente, cid) if cid else Cliente(lista="detal", plazo_dias=30, cupo=0)
+    if request.method == "POST":
+        f = request.form
+        c.nombre = (f.get("nombre") or "").strip()[:140]
+        c.documento = (f.get("documento") or "").strip()[:30] or None
+        c.telefono = (f.get("telefono") or "").strip()[:40] or None
+        c.email = (f.get("email") or "").strip()[:120] or None
+        c.direccion = (f.get("direccion") or "").strip()[:200] or None
+        c.lista = f.get("lista") if f.get("lista") in LISTAS_PRECIO else "detal"
+        c.barrio = (f.get("barrio") or "").strip()[:80] or None
+        coords = leer_coordenadas(f.get("ubicacion"))
+        if coords:
+            c.lat, c.lng = coords
+        elif (f.get("ubicacion") or "").strip() == "":
+            c.lat = c.lng = None
+        if current_user.puede("admin"):
+            nueva_ruta = int(f.get("ruta_id")) if (f.get("ruta_id") or "").isdigit() else None
+            if nueva_ruta != c.ruta_id:
+                c.ruta_id = nueva_ruta
+                c.orden_ruta = (db.session.query(db.func.max(Cliente.orden_ruta)).filter(Cliente.ruta_id == nueva_ruta)
+                                .scalar() or 0) + 1 if nueva_ruta else 0
+            c.cupo = max(n(f.get("cupo")), 0)
+            c.plazo_dias = max(int(n(f.get("plazo_dias"), 30)), 0)
+        c.notas = (f.get("notas") or "").strip()[:300] or None
+        if len(c.nombre) < 2:
+            flash("Escribe el nombre.", "err")
+        elif c.documento and Cliente.query.filter(Cliente.documento == c.documento, Cliente.id != (c.id or 0)).autoflush(False).first():
+            flash("Ya hay otro cliente con ese documento.", "err")
+        else:
+            db.session.add(c)
+            db.session.commit()
+            flash("Cliente guardado.", "ok")
+            return redirect(url_for("cliente_detalle", cid=c.id))
+    return render_template("cliente_form.html", c=c, rutas=Ruta.query.filter_by(activa=True).order_by(Ruta.nombre).all())
+
+
+@app.route("/clientes/<int:cid>")
+@requiere("cajero")
+def cliente_detalle(cid):
+    c = get_or_404(Cliente, cid)
+    vs = c.ventas.order_by(Venta.fecha.desc()).limit(100).all()
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    total_comprado = sum(v.neto for v in c.ventas.filter(Venta.estado != "anulada").all())
+    return render_template("cliente_detalle.html", c=c, ventas=vs, saldo=saldo_cliente(c), medios=medios,
+                           total_comprado=total_comprado, turno=turno_abierto())
+
+
+@app.route("/clientes/<int:cid>/archivar", methods=["POST"])
+@requiere("admin")
+def cliente_archivar(cid):
+    c = get_or_404(Cliente, cid)
+    if saldo_cliente(c) > 0:
+        flash("No se puede archivar: tiene saldo pendiente.", "err")
+        return redirect(url_for("cliente_detalle", cid=cid))
+    c.activo = False
+    db.session.commit()
+    flash("Cliente archivado.", "ok")
+    return redirect(url_for("clientes"))
+
+
+# =========================================================== cotizaciones
+@app.route("/cotizaciones")
+@requiere("cajero")
+def cotizaciones():
+    lista = Cotizacion.query.order_by(Cotizacion.fecha.desc()).limit(200).all()
+    return render_template("cotizaciones.html", cotizaciones=lista, hoy=ahora())
+
+
+@app.route("/cotizaciones/<int:cid>")
+@requiere("cajero")
+def cotizacion_detalle(cid):
+    c = get_or_404(Cotizacion, cid)
+    cfg = config()
+    texto = "\n".join([f"*{cfg.nombre}* · Cotización {c.folio}", ""] +
+                      [f"{cant(i.cantidad)} × {i.nombre} — {pesos(i.cantidad * i.precio)}" for i in c.items] +
+                      ([f"Descuento: -{pesos(c.descuento)}"] if c.descuento else []) +
+                      ["", f"*Total: {pesos(c.total)}*", f"Válida por {c.vigencia_dias} días."])
+    return render_template("cotizacion_detalle.html", c=c, wa=wa_link(c.cliente_tel, texto),
+                           vence=c.fecha + timedelta(days=c.vigencia_dias))
+
+
+@app.route("/cotizaciones/<int:cid>/descartar", methods=["POST"])
+@requiere("cajero")
+def cotizacion_descartar(cid):
+    c = get_or_404(Cotizacion, cid)
+    if c.estado == "abierta":
+        c.estado = "descartada"
+        db.session.commit()
+    return redirect(url_for("cotizaciones"))
+
+
+# ======================================================== pedidos web (admin)
+@app.route("/pedidos")
+@requiere("cajero")
+def pedidos():
+    estado = request.args.get("estado", "pendiente")
+    origen = request.args.get("origen", "")
+    q = Pedido.query
+    if estado in ("pendiente", "confirmado", "cancelado"):
+        q = q.filter_by(estado=estado)
+    if origen == "preventa":
+        q = q.filter(Pedido.origen == "preventa")
+    elif origen == "web":
+        q = q.filter(or_(Pedido.origen == "web", Pedido.origen.is_(None)))
+    return render_template("pedidos.html", pedidos=q.order_by(Pedido.fecha.desc()).limit(200).all(), estado=estado,
+                           origen=origen, vencido=pedido_vencido)
+
+
+@app.route("/pedidos/<int:pid>")
+@requiere("cajero")
+def pedido_detalle(pid):
+    p = get_or_404(Pedido, pid)
+    cfg = config()
+    texto = (f"Hola {p.nombre.split()[0]}, te saluda {cfg.nombre}. Recibimos tu pedido {p.folio} por {pesos(p.total)}. ")
+    return render_template("pedido_detalle.html", p=p, vencido=pedido_vencido(p), wa=wa_link(p.telefono, texto),
+                           venta=db.session.get(Venta, p.venta_id) if p.venta_id else None)
+
+
+@app.route("/pedidos/<int:pid>/cancelar", methods=["POST"])
+@requiere("cajero")
+def pedido_cancelar(pid):
+    p = get_or_404(Pedido, pid)
+    if p.estado == "pendiente":
+        p.estado = "cancelado"
+        p.gestion_nota = (request.form.get("motivo") or "").strip()[:300] or "Cancelado"
+        db.session.commit()
+        flash(f"Pedido {p.folio} cancelado; las unidades apartadas vuelven a estar disponibles.", "ok")
+    return redirect(url_for("pedido_detalle", pid=pid))
+
+
+# ============================================================== productos
+@app.route("/productos")
+@requiere("cajero", "bodega")
+def productos():
+    q = request.args.get("q", "")
+    cat = request.args.get("cat", type=int)
+    filtro = request.args.get("f", "")
+    query = Producto.query.filter(Producto.activo.is_(filtro != "inactivos"))
+    if cat:
+        query = query.filter(Producto.categoria_id == cat)
+    if q.strip():
+        for palabra in normalizar(q).split()[:6]:
+            query = query.filter(Producto.busqueda.like(f"%{palabra}%"))
+    lista = query.order_by(Producto.nombre).all()
+    if filtro == "bajos":
+        lista = [p for p in lista if p.bajo_minimo]
+    elif filtro == "agotados":
+        lista = [p for p in lista if (p.stock or 0) <= 0 and not p.virtual]
+    elif filtro == "virtual":
+        lista = [p for p in lista if p.virtual]
+    elif filtro == "sinfoto":
+        lista = [p for p in lista if not p.imagen_v]
+    total_valor = sum(p.valor_inventario for p in lista)
+    return render_template("productos.html", productos=lista[:600], total=len(lista), q=q, cat=cat, filtro=filtro,
+                           categorias=Categoria.query.order_by(Categoria.nombre).all(), total_valor=total_valor,
+                           reservado=reservado_por_producto())
+
+
+@app.route("/productos/excel")
+@requiere("cajero", "bodega")
+def productos_excel():
+    """Descarga el inventario en Excel (todo, virtual, con inventario, alertas y movimientos)."""
+    import exportar
+    hoy = ahora().date()
+    try:
+        desde = datetime.strptime(request.args.get("desde", ""), "%Y-%m-%d").date()
+    except ValueError:
+        desde = hoy - timedelta(days=90)
+    try:
+        hasta = datetime.strptime(request.args.get("hasta", ""), "%Y-%m-%d").date()
+    except ValueError:
+        hasta = hoy
+    productos = (Producto.query.options(db.joinedload(Producto.categoria)).filter(Producto.activo.is_(True))
+                 .order_by(Producto.codigo_interno, Producto.nombre).all())
+    por_surtir = {}
+    for it in services.pendientes_por_surtir():
+        por_surtir[it.producto_id] = por_surtir.get(it.producto_id, 0) + (it.por_surtir or 0)
+    movs = (Movimiento.query.options(db.joinedload(Movimiento.producto), db.joinedload(Movimiento.usuario))
+            .filter(Movimiento.fecha >= datetime.combine(desde, datetime.min.time()),
+                    Movimiento.fecha < datetime.combine(hasta + timedelta(days=1), datetime.min.time()))
+            .order_by(Movimiento.fecha, Movimiento.id).all())
+    buf = exportar.inventario_excel(productos, reservado_por_producto(), por_surtir, movs, current_user.ve_costos,
+                                    config(), desde, hasta)
+    return send_file(buf, as_attachment=True, download_name=f"inventario_{hoy:%Y%m%d}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+CAMPOS_AVISO = [("nombre", "Nombre"), ("codigo", "Código proveedor"), ("codigo_barras", "Código de barras"),
+                 ("categoria", "Categoría"), ("marca", "Marca"), ("referencia", "Referencia"),
+                 ("compatibilidad", "Compatible con"), ("equivalencias", "Equivalencias"), ("ubicacion", "Ubicación"),
+                 ("unidad", "Unidad"), ("precio_detal", "Precio detal"), ("precio_mayor", "Precio mayor"),
+                 ("precio_taller", "Precio taller"), ("regla", "Ganancia"), ("stock_minimo", "Stock mínimo"),
+                 ("virtual", "Bodega virtual"), ("costo_virtual", "Costo virtual"), ("volver_virtual", "Volver a virtual"),
+                 ("descripcion", "Descripción"), ("foto", "Foto"), ("en_tienda", "En la tienda"),
+                 ("destacado", "Destacado"), ("activo", "Activo")]
+PESOS_AVISO = {"precio_detal", "precio_mayor", "precio_taller", "costo_virtual"}
+
+
+def _foto_producto(p):
+    """Valores del repuesto para comparar antes y después de editarlo."""
+    d = {k: getattr(p, k, None) for k, _ in CAMPOS_AVISO if hasattr(p, k)}
+    d["categoria"] = p.categoria.nombre if getattr(p, "categoria", None) else None
+    d["equivalencias"] = ", ".join(p.lista_equivalencias)
+    d["regla"] = p.regla_txt or "% general"
+    d["foto"] = p.imagen_v
+    return d
+
+
+def _diferencias_producto(a, b):
+    def txt(k, v):
+        if isinstance(v, bool) or k in ("virtual", "volver_virtual", "en_tienda", "destacado", "activo"):
+            return "sí" if v else "no"
+        if k in PESOS_AVISO:
+            return pesos(v or 0)
+        if v in (None, ""):
+            return "—"
+        if isinstance(v, float):
+            return cant(v)
+        return str(v)[:80]
+    out = []
+    for k, etq in CAMPOS_AVISO:
+        va, vb = (a or {}).get(k), b.get(k)
+        if k in PESOS_AVISO or k == "stock_minimo":
+            va, vb = round(va or 0), round(vb or 0)
+        if (va or None) == (vb or None):
+            continue
+        if k == "descripcion":
+            out.append("Descripción: cambió")
+        elif k == "foto":
+            out.append("Foto: " + ("la quitó" if not vb else "cambió"))
+        else:
+            out.append(f"{etq}: {txt(k, va)} → {txt(k, vb)}")
+    return out
+
+
+@app.route("/productos/nuevo", methods=["GET", "POST"])
+@app.route("/productos/<int:pid>/editar", methods=["GET", "POST"])
+@requiere("bodega")
+def producto_form(pid=None):
+    TOL_STOCK = 1e-6
+    p = get_or_404(Producto, pid) if pid else Producto(unidad="unidad", en_tienda=True, activo=True, stock=0,
+                                                       costo_promedio=0, iva_pct=0)
+    cfg = config()
+    if not pid and request.method == "GET" and request.args.get("virtual"):
+        p.virtual = True
+    if request.method == "POST":
+        f = request.form
+        nuevo = p.id is None
+        antes = _foto_producto(p) if not nuevo else None
+        p.codigo = (f.get("codigo") or "").strip()[:60]
+        p.nombre = (f.get("nombre") or "").strip()[:200]
+        p.codigo_barras = (f.get("codigo_barras") or "").strip()[:60] or None
+        p.categoria_id = int(f.get("categoria_id")) if (f.get("categoria_id") or "").isdigit() else None
+        if "equivalencias" in f:
+            p.equivalencias = "\n".join(separar_equivalencias(f.get("equivalencias"))) or None
+        for campo, largo in (("marca", 80), ("referencia", 80), ("compatibilidad", 400), ("ubicacion", 60)):
+            setattr(p, campo, (f.get(campo) or "").strip()[:largo] or None)
+        p.unidad = f.get("unidad") if f.get("unidad") in UNIDADES else "unidad"
+        p.descripcion = (f.get("descripcion") or "").strip() or None
+        p.stock_minimo = max(n(f.get("stock_minimo")), 0)
+        p.precio_detal = max(round(n(f.get("precio_detal"))), 0)
+        p.precio_mayor = max(round(n(f.get("precio_mayor"))), 0)
+        p.precio_taller = max(round(n(f.get("precio_taller"))), 0)
+        gt = f.get("ganancia_tipo") or ""
+        if "ganancia_tipo" in f:
+            if gt in ("pct", "valor") and n(f.get("ganancia_valor")) > 0:
+                p.ganancia_tipo, p.ganancia_valor = gt, (pct(f.get("ganancia_valor")) if gt == "pct" else round(n(f.get("ganancia_valor"))))
+            else:
+                p.ganancia_tipo, p.ganancia_valor = None, None
+        p.iva_pct = pct(f.get("iva_pct")) if cfg.cobra_iva else (p.iva_pct or 0)
+        p.en_tienda = bool(f.get("en_tienda"))
+        p.destacado = bool(f.get("destacado"))
+        p.activo = bool(f.get("activo")) if not nuevo else True
+        errores = []
+        if "virtual_form" in f:
+            p.volver_virtual = bool(f.get("volver_virtual"))
+        quiere_virtual = bool(f.get("virtual"))
+        if quiere_virtual and not p.virtual and (p.stock or 0) > TOL_STOCK:
+            errores.append("Solo un repuesto sin unidades (stock 0) puede pasar a la bodega virtual.")
+        elif quiere_virtual:
+            p.virtual = True
+            p.costo_virtual = max(round(n(f.get("costo_virtual"))), 0)
+            if p.costo_virtual <= 0:
+                errores.append("Escribe el costo virtual (lo que te costaría al comprarlo).")
+        else:
+            p.virtual = False
+        with db.session.no_autoflush:
+            dup_codigo = p.codigo and Producto.query.filter(Producto.codigo.ilike(p.codigo), Producto.id != (p.id or 0)).first()
+            dup_barras = p.codigo_barras and Producto.query.filter(Producto.codigo_barras == p.codigo_barras,
+                                                                   Producto.id != (p.id or 0)).first()
+            dup_interno = p.codigo_interno and Producto.query.filter(Producto.codigo_interno == p.codigo_interno,
+                                                                     Producto.id != (p.id or 0)).first()
+        if dup_interno:
+            errores.append("Ese código interno ya lo tiene otro repuesto.")
+        if len(p.nombre) < 2:
+            errores.append("Escribe el nombre del repuesto.")
+        if p.precio_detal <= 0:
+            errores.append("Escribe el precio detal.")
+        if dup_codigo:
+            errores.append("Ese código ya lo tiene otro repuesto.")
+        if dup_barras:
+            errores.append("Ese código de barras ya lo tiene otro repuesto.")
+        stock_ini, costo_ini = n(f.get("stock_inicial")), n(f.get("costo_inicial"))
+        if quiere_virtual:
+            stock_ini = 0
+        if nuevo and stock_ini > 0 and costo_ini <= 0:
+            errores.append("Si cargas stock inicial escribe también el costo unitario.")
+        foto = request.files.get("foto")
+        try:
+            if foto and foto.filename:
+                p.imagen = procesar_imagen(foto)
+                p.imagen_mime = "image/jpeg"
+                p.imagen_v = (p.imagen_v or 0) + 1
+        except ErrorNegocio as e:
+            errores += e.errores
+        if errores:
+            if not nuevo:
+                db.session.rollback()
+                p = db.session.get(Producto, pid)
+            for m in errores:
+                flash(m, "err")
+            return render_template("producto_form.html", p=p, categorias=Categoria.query.order_by(Categoria.nombre).all(),
+                                   unidades=UNIDADES, f=f)
+        db.session.add(p)
+        with db.session.no_autoflush:
+            asignar_codigo_interno(p)
+            if not p.codigo:          # sin código de proveedor: se usa el interno
+                p.codigo = p.codigo_interno
+                if Producto.query.filter(Producto.codigo.ilike(p.codigo), Producto.id != (p.id or 0)).first():
+                    p.codigo = f"MS-{p.codigo_interno}"
+        db.session.flush()
+        if nuevo and stock_ini > 0:
+            try:
+                registrar_ajuste(current_user, "inicial",
+                                 [{"producto_id": p.id, "cantidad": stock_ini, "costo": costo_ini}], "Al crear el repuesto")
+                p.ultimo_costo = costo_ini
+            except ErrorNegocio as e:
+                db.session.rollback()
+                errores_flash(e)
+                return redirect(url_for("producto_form"))
+        db.session.commit()
+        if nuevo:
+            g.aviso_texto = (f"Repuesto nuevo {p.codigo_interno or ''} · {p.nombre}\nPrecio detal {pesos(p.precio_detal)}"
+                             + (" · bodega virtual" if p.virtual else "") + (f" · stock inicial {cant(stock_ini)}" if stock_ini > 0 else ""))
+        else:
+            cambios = _diferencias_producto(antes, _foto_producto(p))
+            if not cambios:
+                g.sin_aviso = True        # guardó sin cambiar nada: no molesta a nadie
+            g.aviso_texto = f"{p.codigo_interno or p.codigo} · {p.nombre}\n" + "\n".join(cambios)
+        flash(f"Repuesto guardado: {p.codigo} · {p.nombre}. Busca arriba el siguiente para editarlo.", "ok")
+        if f.get("otro"):
+            return redirect(url_for("producto_form"))
+        if not nuevo:                 # al editar se queda en la ficha con el buscador arriba
+            return redirect(url_for("producto_form", pid=p.id, guardado=1))
+        return redirect(url_for("producto_detalle", pid=p.id))
+    return render_template("producto_form.html", p=p, categorias=Categoria.query.order_by(Categoria.nombre).all(),
+                           unidades=UNIDADES, f={})
+
+
+@app.route("/productos/<int:pid>")
+@requiere("cajero", "bodega")
+def producto_detalle(pid):
+    p = get_or_404(Producto, pid)
+    movs = Movimiento.query.filter_by(producto_id=p.id).order_by(Movimiento.fecha.desc(), Movimiento.id.desc()).limit(300).all()
+    hoy = ahora().date()
+    ini, fin = rango_dt(hoy - timedelta(days=89), hoy)
+    vendidos_90 = -sum(m.cantidad for m in movs if m.tipo == "venta" and ini <= m.fecha < fin)
+    return render_template("producto_detalle.html", p=p, movs=movs, vendidos_90=vendidos_90,
+                           reservado=reservado_por_producto().get(p.id, 0),
+                           pendientes=services.pendientes_por_surtir(p.id))
+
+
+@app.route("/inventario/por-surtir")
+@requiere("cajero", "bodega")
+def por_surtir():
+    """Ventas de la bodega virtual que todavía hay que comprar para entregar."""
+    items = services.pendientes_por_surtir()
+    resumen = {}
+    for it in items:
+        r = resumen.setdefault(it.producto_id, {"p": it.producto, "cantidad": 0.0, "ventas": 0, "costo": 0.0})
+        r["cantidad"] += it.por_surtir
+        r["ventas"] += 1
+        r["costo"] += it.por_surtir * (it.costo_estimado or 0)
+    resumen = sorted(resumen.values(), key=lambda r: r["p"].nombre)
+    return render_template("por_surtir.html", items=items, resumen=resumen,
+                           total_costo=sum(r["costo"] for r in resumen))
+
+
+@app.route("/productos/<int:pid>/foto/borrar", methods=["POST"])
+@requiere("bodega")
+def producto_foto_borrar(pid):
+    p = get_or_404(Producto, pid)
+    p.imagen = None
+    p.imagen_v = 0
+    db.session.commit()
+    flash("Foto eliminada.", "ok")
+    return redirect(url_for("producto_form", pid=pid))
+
+
+@app.route("/productos/plantilla")
+@requiere("bodega")
+def productos_plantilla():
+    import exportar
+    return send_file(exportar.plantilla(current_user.ve_costos), as_attachment=True, download_name="plantilla_repuestos.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.route("/productos/plantilla.csv")
+@requiere("bodega")
+def productos_plantilla_csv():
+    return Response(importador.plantilla_csv(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=plantilla_repuestos.csv"})
+
+
+@app.route("/productos/importar")
+@requiere("bodega")
+def productos_importar():
+    cargas = CargaMasiva.query.order_by(CargaMasiva.id.desc()).limit(15).all()
+    return render_template("importar.html", cargas=cargas, tam_lote=importador.TAM_LOTE)
+
+
+@app.route("/productos/imagenes-zip", methods=["POST"])
+@requiere("bodega")
+def productos_imagenes_zip():
+    archivo = request.files.get("zip")
+    if not archivo or not archivo.filename.lower().endswith(".zip"):
+        flash("Sube un archivo .zip con las fotos.", "err")
+        return redirect(url_for("productos_importar"))
+    try:
+        r = importador.cargar_imagenes_zip(archivo, procesar_imagen, bool(request.form.get("solo_sin_foto")))
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+        return redirect(url_for("productos_importar"))
+    flash(f"Fotos cargadas: {r['fotos']} foto(s) puestas en {r['productos']} repuesto(s).", "ok")
+    if r["sin_match"]:
+        flash(f"Sin repuesto con ese código o referencia ({len(r['sin_match'])}): " + ", ".join(r["sin_match"][:30])
+              + ("…" if len(r["sin_match"]) > 30 else ""), "err")
+    if r["malas"]:
+        flash("No se pudieron leer: " + ", ".join(r["malas"][:20]), "err")
+    return redirect(url_for("productos_importar"))
+
+
+# Fotos en ZIP por partes (para que un ZIP grande no se corte por tiempo): se guarda el ZIP un rato en el
+# servidor y se procesan 10 fotos por llamada mostrando el avance.
+FOTOS_LOTE = 10
+
+
+def _ruta_zip(token):
+    import tempfile
+    if not re.fullmatch(r"[a-f0-9]{32}", token or ""):
+        raise ErrorNegocio("Carga de fotos no válida. Vuelve a subir el ZIP.")
+    return os.path.join(tempfile.gettempdir(), f"fotos_{token}.zip")
+
+
+@app.route("/productos/fotos-zip/iniciar", methods=["POST"])
+@requiere("bodega")
+def fotos_zip_iniciar():
+    import uuid
+    archivo = request.files.get("zip")
+    if not archivo or not archivo.filename.lower().endswith(".zip"):
+        return jsonify(ok=False, error="Sube un archivo .zip con las fotos."), 400
+    token = uuid.uuid4().hex
+    ruta = _ruta_zip(token)
+    archivo.save(ruta)
+    try:
+        total = importador.contar_imagenes_zip(ruta)
+    except ErrorNegocio as e:
+        os.remove(ruta)
+        return jsonify(ok=False, error=" ".join(e.errores)), 400
+    if not total:
+        os.remove(ruta)
+        return jsonify(ok=False, error="El ZIP no trae fotos JPG, PNG o WEBP."), 400
+    return jsonify(ok=True, token=token, total=total, lote=FOTOS_LOTE)
+
+
+@app.route("/productos/fotos-zip/lote", methods=["POST"])
+@requiere("bodega")
+def fotos_zip_lote():
+    d = request.get_json(silent=True) or {}
+    try:
+        ruta = _ruta_zip(d.get("token"))
+        if not os.path.exists(ruta):
+            raise ErrorNegocio("El ZIP ya no está en el servidor. Vuelve a subirlo.")
+        desde = max(int(d.get("desde") or 0), 0)
+        with open(ruta, "rb") as fh:
+            r = importador.cargar_imagenes_zip(fh, procesar_imagen, bool(d.get("solo_sin_foto")), desde, FOTOS_LOTE)
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, error=" ".join(e.errores)), 400
+    fin = desde + FOTOS_LOTE >= r["total"]
+    if fin:
+        avisar_cambio("Repuestos", f"Subió fotos de repuestos por ZIP ({r['total']} fotos en el archivo)", "", "/productos")
+        db.session.commit()
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+    return jsonify(ok=True, fin=fin, siguiente=desde + FOTOS_LOTE, **r)
+
+
+@app.route("/productos/carga/leer-excel", methods=["POST"])
+@requiere("bodega")
+def carga_leer_excel():
+    archivo = request.files.get("archivo")
+    if not archivo or not archivo.filename.lower().endswith(".xlsx"):
+        return jsonify(ok=False, error="Sube un archivo .xlsx o .csv."), 400
+    try:
+        encabezados, filas = importador.leer_excel(archivo)
+    except ErrorNegocio as e:
+        return jsonify(ok=False, error=" ".join(e.errores)), 400
+    return jsonify(ok=True, encabezados=encabezados, filas=filas)
+
+
+def _json_carga():
+    datos = request.get_json(silent=True) or {}
+    carga = db.session.get(CargaMasiva, int(datos.get("carga_id") or 0))
+    if not carga:
+        abort(404)
+    return datos, carga
+
+
+@app.route("/productos/carga/iniciar", methods=["POST"])
+@requiere("bodega")
+def carga_iniciar():
+    datos = request.get_json(silent=True) or {}
+    carga = importador.iniciar_carga(str(datos.get("archivo") or ""), current_user.id)
+    db.session.commit()
+    return jsonify(ok=True, carga_id=carga.id, consecutivo=carga.consecutivo)
+
+
+@app.route("/productos/carga/lote", methods=["POST"])
+@requiere("bodega")
+def carga_lote():
+    datos = request.get_json(silent=True) or {}
+    carga = db.session.query(CargaMasiva).filter_by(id=int(datos.get("carga_id") or 0)).with_for_update().first()
+    if not carga:
+        return jsonify(ok=False, error="La carga no existe; vuelve a empezar."), 404
+    try:
+        r = importador.procesar_lote(carga, datos.get("filas") or [], int(datos.get("indice") or 0),
+                                     current_user.id)
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, error=" ".join(e.errores)), 400
+    return jsonify(ok=True, **r)
+
+
+@app.route("/productos/carga/finalizar", methods=["POST"])
+@requiere("bodega")
+def carga_finalizar():
+    datos, carga = _json_carga()
+    r = importador.finalizar_carga(carga)
+    try:
+        avisar_cambio("Repuestos", f"Carga por Excel {carga.consecutivo}: {carga.creados} nuevos, {carga.actualizados} actualizados",
+                      f"Archivo: {carga.archivo or '—'}", url_for("carga_detalle", cid=carga.id))
+    except Exception:
+        pass
+    db.session.commit()
+    return jsonify(ok=True, url=url_for("carga_detalle", cid=carga.id), **r)
+
+
+@app.route("/productos/cargas/<int:cid>")
+@requiere("bodega")
+def carga_detalle(cid):
+    return render_template("carga_detalle.html", c=get_or_404(CargaMasiva, cid))
+
+
+@app.route("/productos/cargas/<int:cid>/rechazados.csv")
+@requiere("bodega")
+def carga_rechazados(cid):
+    c = get_or_404(CargaMasiva, cid)
+    return Response(importador.rechazados_csv(c), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename={c.consecutivo}-rechazados.csv"})
+
+
+@app.route("/categorias", methods=["POST"])
+@requiere("bodega")
+def categorias():
+    accion = request.form.get("accion")
+    if accion == "crear":
+        nombre = (request.form.get("nombre") or "").strip()[:80]
+        if nombre and not Categoria.query.filter(Categoria.nombre.ilike(nombre)).first():
+            db.session.add(Categoria(nombre=nombre))
+            db.session.commit()
+            flash("Categoría creada.", "ok")
+    elif accion == "renombrar":
+        c = db.session.get(Categoria, int(request.form.get("id") or 0))
+        nombre = (request.form.get("nombre") or "").strip()[:80]
+        if c and nombre:
+            c.nombre = nombre
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                flash("Ya existe una categoría con ese nombre.", "err")
+    elif accion == "borrar":
+        c = db.session.get(Categoria, int(request.form.get("id") or 0))
+        if c:
+            if Producto.query.filter_by(categoria_id=c.id).first():
+                flash("No se puede borrar: hay repuestos en esa categoría.", "err")
+            else:
+                db.session.delete(c)
+                db.session.commit()
+    return redirect(request.form.get("volver") or url_for("configuracion") + "#categorias")
+
+
+@app.route("/kardex")
+@requiere("bodega")
+def kardex():
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    q = Movimiento.query.filter(Movimiento.fecha >= ini, Movimiento.fecha < fin)
+    if request.args.get("tipo") in TIPOS_MOV:
+        q = q.filter(Movimiento.tipo == request.args["tipo"])
+    movs = q.order_by(Movimiento.fecha.desc(), Movimiento.id.desc()).limit(800).all()
+    return render_template("kardex.html", movs=movs, desde=desde, hasta=hasta, tipos=TIPOS_MOV)
+
+
+# =============================================================== compras
+def items_desde_form(prefijo_costo="costo"):
+    ids = request.form.getlist("producto_id")
+    cants = request.form.getlist("cantidad")
+    costos = request.form.getlist(prefijo_costo)
+    out = []
+    for i, pid in enumerate(ids):
+        if not pid:
+            continue
+        out.append({"producto_id": pid, "cantidad": n(cants[i] if i < len(cants) else 0),
+                    prefijo_costo: n(costos[i] if i < len(costos) else 0)})
+    return out
+
+
+def precarga_producto():
+    p = db.session.get(Producto, request.args.get("p", type=int) or 0)
+    return producto_json(p, ver_costo=True) if p else None
+
+
+@app.route("/compras")
+@requiere("bodega")
+def compras():
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    q = Compra.query
+    if request.args.get("f") == "porpagar":
+        q = q.filter(Compra.anulada.is_(False), Compra.pagado < Compra.total)
+    else:
+        q = q.filter(Compra.fecha >= ini, Compra.fecha < fin)
+    lista = q.order_by(Compra.fecha.desc()).limit(400).all()
+    por_pagar = sum(c.saldo for c in Compra.query.filter(Compra.anulada.is_(False), Compra.pagado < Compra.total).all())
+    return render_template("compras.html", compras=lista, desde=desde, hasta=hasta, por_pagar=por_pagar,
+                           total=sum(c.total for c in lista if not c.anulada))
+
+
+@app.route("/compras/nueva", methods=["GET", "POST"])
+@requiere("bodega")
+def compra_nueva():
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    proveedores = Proveedor.query.filter_by(activo=True).order_by(Proveedor.nombre).all()
+    if request.method == "POST":
+        f = request.form
+        prov = db.session.get(Proveedor, int(f.get("proveedor_id") or 0)) if (f.get("proveedor_id") or "").isdigit() else None
+        medio = db.session.get(MedioPago, int(f.get("medio_id") or 0)) if (f.get("medio_id") or "").isdigit() else None
+        try:
+            c = registrar_compra(current_user, prov, items_desde_form(), f.get("factura"), f.get("nota"),
+                                 fecha_form(f.get("fecha")),
+                                 {"modo": f.get("modo"), "medio": medio, "desde_caja": bool(f.get("desde_caja"))},
+                                 int(n(f.get("plazo"), 30)), actualizar_precios=bool(f.get("actualizar_precios")))
+            cambios = list(c.precios_cambiados)
+            db.session.commit()
+            g.aviso_texto = (f"Proveedor: {c.proveedor.nombre if c.proveedor else '—'} · factura {c.factura or '—'} · total {pesos(c.total)}"
+                             + (" · a crédito" if (c.total or 0) - (getattr(c, 'pagado', 0) or 0) > 0.5 else "") + "\n"
+                             + "\n".join(f"{cant(it.cantidad)} × {it.producto.nombre[:50]} a {pesos(it.costo_unitario)}" for it in c.items[:12])
+                             + (f"\n… y {len(c.items) - 12} más" if len(c.items) > 12 else ""))
+            flash(f"Compra C-{c.numero:05d} registrada: el stock y el costo promedio quedaron actualizados.", "ok")
+            if cambios:
+                flash("Precio detal actualizado: " + " · ".join(f"{p.codigo} {p.nombre[:30]} {pesos(a)} → {pesos(b)}" for p, a, b in cambios[:15])
+                      + (f" y {len(cambios) - 15} más" if len(cambios) > 15 else ""), "ok")
+            return redirect(url_for("compra_detalle", cid=c.id))
+        except ErrorNegocio as e:
+            db.session.rollback()
+            errores_flash(e)
+    return render_template("compra_form.html", medios=medios, proveedores=proveedores, turno=turno_abierto(),
+                           hoy=ahora().date(), pre=precarga_producto())
+
+
+@app.route("/compras/<int:cid>")
+@requiere("bodega")
+def compra_detalle(cid):
+    c = get_or_404(Compra, cid)
+    from models import MOTIVOS_DEV_COMPRA
+    return render_template("compra_detalle.html", c=c, medios=MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all(),
+                           turno=turno_abierto(), motivos_dev=MOTIVOS_DEV_COMPRA)
+
+
+@app.route("/compras/<int:cid>/pago", methods=["POST"])
+@requiere("bodega")
+def compra_pago(cid):
+    c = get_or_404(Compra, cid)
+    medio = db.session.get(MedioPago, int(request.form.get("medio_id") or 0))
+    try:
+        if medio is None:
+            raise ErrorNegocio("Elige el medio de pago.")
+        pagar_compra(c, current_user, n(request.form.get("valor")), medio, bool(request.form.get("desde_caja")))
+        db.session.commit()
+        flash("Pago al proveedor registrado.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("compra_detalle", cid=cid))
+
+
+@app.route("/compras/<int:cid>/devolver", methods=["POST"])
+@requiere("bodega")
+def compra_devolver(cid):
+    from models import MedioPago as _MP
+    c = get_or_404(Compra, cid)
+    f = request.form
+    cantidades = {k[4:]: n(v) for k, v in f.items() if k.startswith("dev_") and n(v) > 0}
+    medio = db.session.get(_MP, int(f.get("medio_id") or 0)) if f.get("reembolso") else None
+    try:
+        d = services.devolver_a_proveedor(c, current_user, cantidades, f.get("motivo"), f.get("nota"), medio)
+        db.session.commit()
+        msg = f"Devolución {d.folio} registrada por {pesos(d.total)}."
+        if d.descontado:
+            msg += f" Se descontaron {pesos(d.descontado)} de lo que se le debe al proveedor."
+        if d.reembolso:
+            msg += f" Entraron {pesos(d.reembolso)} a la caja como reembolso."
+        elif d.total - d.descontado > 0:
+            msg += f" Quedan {pesos(d.total - d.descontado)} a favor con el proveedor."
+        flash(msg, "ok")
+        session["imprimir"] = url_for("dev_compra_ticket", did=d.id)
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("compra_detalle", cid=cid))
+
+
+@app.route("/compras/devolucion/<int:did>/ticket")
+@requiere("bodega")
+def dev_compra_ticket(did):
+    from models import DevolucionCompra
+    d = get_or_404(DevolucionCompra, did)
+    return render_template("ticket_dev_compra.html", d=d, c=d.compra, auto=request.args.get("imprimir") == "1")
+
+
+@app.route("/compras/<int:cid>/anular", methods=["POST"])
+@requiere("admin")
+def compra_anular(cid):
+    c = get_or_404(Compra, cid)
+    try:
+        anular_compra(c, current_user)
+        db.session.commit()
+        flash("Compra anulada; el stock y el costo promedio se recalcularon.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("compra_detalle", cid=cid))
+
+
+@app.route("/proveedores")
+@requiere("bodega")
+def proveedores():
+    lista = Proveedor.query.filter_by(activo=True).order_by(Proveedor.nombre).all()
+    saldos = defaultdict(float)
+    for c in Compra.query.filter(Compra.anulada.is_(False), Compra.pagado < Compra.total).all():
+        saldos[c.proveedor_id] += c.saldo
+    return render_template("proveedores.html", proveedores=lista, saldos=saldos)
+
+
+@app.route("/proveedores/nuevo", methods=["GET", "POST"])
+@app.route("/proveedores/<int:pid>/editar", methods=["GET", "POST"])
+@requiere("bodega")
+def proveedor_form(pid=None):
+    p = get_or_404(Proveedor, pid) if pid else Proveedor()
+    if request.method == "POST":
+        f = request.form
+        p.nombre = (f.get("nombre") or "").strip()[:140]
+        for campo, largo in (("nit", 30), ("telefono", 40), ("contacto", 120), ("ciudad", 80), ("notas", 300)):
+            setattr(p, campo, (f.get(campo) or "").strip()[:largo] or None)
+        if f.get("archivar"):
+            p.activo = False
+        if len(p.nombre) < 2:
+            flash("Escribe el nombre del proveedor.", "err")
+        else:
+            db.session.add(p)
+            db.session.commit()
+            flash("Proveedor guardado.", "ok")
+            return redirect(request.args.get("volver") or url_for("proveedores"))
+    return render_template("proveedor_form.html", p=p)
+
+
+# ================================================================ ajustes
+@app.route("/ajustes")
+@requiere("bodega")
+def ajustes():
+    lista = Ajuste.query.order_by(Ajuste.fecha.desc()).limit(300).all()
+    return render_template("ajustes.html", ajustes=lista)
+
+
+@app.route("/ajustes/nuevo", methods=["GET", "POST"])
+@requiere("bodega")
+def ajuste_nuevo():
+    if request.method == "POST":
+        try:
+            a = registrar_ajuste(current_user, request.form.get("motivo"), items_desde_form(), request.form.get("nota"))
+            db.session.commit()
+            flash(f"Ajuste A-{a.numero:05d} registrado.", "ok")
+            return redirect(url_for("ajuste_detalle", aid=a.id))
+        except ErrorNegocio as e:
+            db.session.rollback()
+            errores_flash(e)
+    return render_template("ajuste_form.html", motivos=MOTIVOS_AJUSTE, pre=precarga_producto())
+
+
+@app.route("/ajustes/<int:aid>")
+@requiere("bodega")
+def ajuste_detalle(aid):
+    return render_template("ajuste_detalle.html", a=get_or_404(Ajuste, aid))
+
+
+@app.route("/ajustes/<int:aid>/anular", methods=["POST"])
+@requiere("admin")
+def ajuste_anular(aid):
+    a = get_or_404(Ajuste, aid)
+    try:
+        anular_ajuste(a, current_user)
+        db.session.commit()
+        flash("Ajuste anulado.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("ajuste_detalle", aid=aid))
+
+
+# ============================================================ empleados
+@app.route("/empleados")
+@requiere("admin")
+def empleados():
+    return render_template("empleados.html", empleados=Empleado.query.order_by(Empleado.activo.desc(), Empleado.nombre).all())
+
+
+@app.route("/empleados/nuevo", methods=["GET", "POST"])
+@app.route("/empleados/<int:eid>/editar", methods=["GET", "POST"])
+@requiere("admin")
+def empleado_form(eid=None):
+    e = get_or_404(Empleado, eid) if eid else Empleado(tipo_pago="fijo", aux_transporte=True, activo=True,
+                                                       salario=config().smmlv)
+    if request.method == "POST":
+        f = request.form
+        e.nombre = (f.get("nombre") or "").strip()[:140]
+        e.documento = (f.get("documento") or "").strip()[:30] or None
+        e.cargo = (f.get("cargo") or "").strip()[:80] or None
+        e.telefono = (f.get("telefono") or "").strip()[:40] or None
+        e.tipo_pago = f.get("tipo_pago") if f.get("tipo_pago") in TIPOS_PAGO_EMP else "fijo"
+        e.salario = max(n(f.get("salario")), 0)
+        e.comision_pct = min(max(pct(f.get("comision_pct")), 0), 100)
+        e.aux_transporte = bool(f.get("aux_transporte"))
+        e.usuario_id = int(f.get("usuario_id")) if (f.get("usuario_id") or "").isdigit() else None
+        e.fecha_ingreso = _fecha(f.get("fecha_ingreso"))
+        e.activo = bool(f.get("activo")) if eid else True
+        if len(e.nombre) < 2:
+            flash("Escribe el nombre.", "err")
+        elif e.tipo_pago in ("comision", "mixto") and not e.usuario_id:
+            flash("Para pagar comisión enlaza el usuario con el que vende en el POS.", "err")
+        else:
+            db.session.add(e)
+            db.session.commit()
+            flash("Empleado guardado.", "ok")
+            return redirect(url_for("empleados"))
+    return render_template("empleado_form.html", e=e, usuarios=Usuario.query.filter_by(activo=True).all(),
+                           tipos=TIPOS_PAGO_EMP)
+
+
+@app.route("/nomina")
+@requiere("admin")
+def nominas():
+    lista = PagoNomina.query.order_by(PagoNomina.fecha_pago.desc(), PagoNomina.id.desc()).limit(300).all()
+    return render_template("nominas.html", nominas=lista)
+
+
+@app.route("/nomina/nueva", methods=["GET", "POST"])
+@requiere("admin")
+def nomina_nueva():
+    cfg = config()
+    hoy = ahora().date()
+    f = request.form if request.method == "POST" else request.args
+    emp = db.session.get(Empleado, int(f.get("empleado_id"))) if (f.get("empleado_id") or "").isdigit() else None
+    desde = _fecha(f.get("desde"), hoy.replace(day=1) if hoy.day <= 15 else hoy.replace(day=16))
+    hasta = _fecha(f.get("hasta"), hoy)
+    dias = int(n(f.get("dias"), min((hasta - desde).days + 1, 30)))
+    valores = {k: n(f.get(k)) for k in ("horas_extra", "bonificaciones", "otras_deducciones")}
+    marcado = request.method == "POST" or "_c" in f
+    ss = bool(f.get("seguridad_social")) if marcado else True
+    pr = bool(f.get("prestaciones")) if marcado else True
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    if request.method == "POST":
+        medio = db.session.get(MedioPago, int(f.get("medio_id") or 0))
+        try:
+            pago = nom.registrar(emp, cfg, desde, hasta, _fecha(f.get("fecha_pago"), hoy), dias,
+                                 deducciones_detalle=f.get("deducciones_detalle"), seguridad_social=ss,
+                                 prestaciones=pr, medio=medio, desde_caja=bool(f.get("desde_caja")),
+                                 nota=f.get("nota"), usuario_id=current_user.id, **valores)
+            db.session.commit()
+            flash("Nómina registrada.", "ok")
+            return redirect(url_for("nomina_detalle", nid=pago.id))
+        except ErrorNegocio as e:
+            db.session.rollback()
+            errores_flash(e)
+    calc = None
+    if emp:
+        calc = nom.calcular(emp, cfg, dias, nom.ventas_del_periodo(emp, desde, hasta), seguridad_social=ss,
+                            prestaciones=pr, **valores)
+    return render_template("nomina_form.html", empleados=Empleado.query.filter_by(activo=True).order_by(Empleado.nombre).all(),
+                           emp=emp, desde=desde, hasta=hasta, dias=dias, valores=valores, calc=calc, ss=ss, pr=pr,
+                           medios=medios, turno=turno_abierto(), hoy=hoy, f=f)
+
+
+@app.route("/nomina/<int:nid>")
+@requiere("admin")
+def nomina_detalle(nid):
+    return render_template("nomina_detalle.html", p=get_or_404(PagoNomina, nid))
+
+
+@app.route("/nomina/<int:nid>/anular", methods=["POST"])
+@requiere("admin")
+def nomina_anular(nid):
+    p = get_or_404(PagoNomina, nid)
+    try:
+        nom.anular(p, current_user.id)
+        db.session.commit()
+        flash("Nómina anulada.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("nomina_detalle", nid=nid))
+
+
+# ================================================================ gastos
+@app.route("/gastos", methods=["GET", "POST"])
+@requiere("admin")
+def gastos():
+    medios = MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all()
+    if request.method == "POST":
+        f = request.form
+        medio = db.session.get(MedioPago, int(f.get("medio_id") or 0))
+        try:
+            valor = round(n(f.get("valor")))
+            desc = (f.get("descripcion") or "").strip()
+            if valor <= 0:
+                raise ErrorNegocio("Escribe el valor del gasto.")
+            if len(desc) < 3:
+                raise ErrorNegocio("Escribe la descripción.")
+            if f.get("categoria") not in CATEGORIAS_GASTO:
+                raise ErrorNegocio("Elige la categoría.")
+            g = Gasto(fecha=fecha_form(f.get("fecha")), categoria=f["categoria"], descripcion=desc[:200], valor=valor,
+                      medio=medio, usuario_id=current_user.id)
+            db.session.add(g)
+            db.session.flush()
+            if f.get("desde_caja") and medio:
+                g.mov_caja_id = mov_caja("egreso", valor, medio, f"Gasto: {desc[:150]}", "gasto", g.id, current_user.id).id
+            db.session.commit()
+            flash("Gasto registrado.", "ok")
+            return redirect(url_for("gastos"))
+        except ErrorNegocio as e:
+            db.session.rollback()
+            errores_flash(e)
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    lista = Gasto.query.filter(Gasto.fecha >= ini, Gasto.fecha < fin).order_by(Gasto.fecha.desc()).all()
+    return render_template("gastos.html", fijos=invmod.fijos_del_mes(), fijos_todos=GastoFijo.query.filter_by(activo=True).order_by(GastoFijo.nombre).all(),
+                           gastos=lista, categorias=CATEGORIAS_GASTO, medios=medios, desde=desde,
+                           hasta=hasta, total=sum(g.valor for g in lista if not g.anulado), turno=turno_abierto(),
+                           hoy=ahora().date())
+
+
+# ------------------------------------------------------------- gastos fijos (se repiten cada mes)
+@app.route("/gastos/fijos", methods=["POST"])
+@requiere("admin")
+def gastos_fijos_guardar():
+    f = request.form
+    gf = get_or_404(GastoFijo, int(f["id"])) if f.get("id") else GastoFijo()
+    if f.get("accion") == "desactivar" and gf.id:
+        gf.activo = False
+        db.session.commit()
+        flash(f"«{gf.nombre}» ya no se repite.", "ok")
+        return redirect(url_for("gastos"))
+    nombre = (f.get("nombre") or "").strip()[:120]
+    valor = round(n(f.get("valor")))
+    if len(nombre) < 3 or valor <= 0 or f.get("categoria") not in CATEGORIAS_GASTO:
+        flash("Escribe el nombre, el valor y la categoría del gasto fijo.", "err")
+        return redirect(url_for("gastos"))
+    gf.nombre, gf.valor, gf.categoria = nombre, valor, f["categoria"]
+    gf.dia = min(max(int(n(f.get("dia"), 1)), 1), 31)
+    gf.medio_id = int(f.get("medio_id") or 0) or None
+    gf.desde = _fecha(f.get("desde")) or gf.desde or ahora().date().replace(day=1)
+    gf.nota = (f.get("nota") or "").strip()[:200] or None
+    gf.activo = True
+    db.session.add(gf)
+    db.session.commit()
+    flash(f"Gasto fijo «{gf.nombre}» guardado: {pesos(gf.valor)} cada mes, el día {gf.dia}.", "ok")
+    return redirect(url_for("gastos"))
+
+
+@app.route("/gastos/fijos/<int:fid>/pagar", methods=["POST"])
+@requiere("admin")
+def gasto_fijo_pagar(fid):
+    gf = get_or_404(GastoFijo, fid)
+    f = request.form
+    hoy = ahora().date()
+    per = invmod.periodo_de(hoy)
+    try:
+        if Gasto.query.filter_by(gasto_fijo_id=gf.id, periodo=per, anulado=False).first():
+            raise ErrorNegocio(f"«{gf.nombre}» ya está pagado este mes.")
+        valor = round(n(f.get("valor"), gf.valor))
+        if valor <= 0:
+            raise ErrorNegocio("Escribe el valor pagado.")
+        medio = db.session.get(MedioPago, int(f.get("medio_id") or gf.medio_id or 0))
+        mes = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
+               "noviembre", "diciembre"][hoy.month]
+        g = Gasto(fecha=fecha_form(f.get("fecha")), categoria=gf.categoria, descripcion=f"{gf.nombre} · {mes} {hoy.year}"[:200],
+                  valor=valor, medio=medio, usuario_id=current_user.id, gasto_fijo_id=gf.id, periodo=per)
+        db.session.add(g)
+        db.session.flush()
+        if f.get("desde_caja") and medio:
+            g.mov_caja_id = mov_caja("egreso", valor, medio, f"Gasto: {g.descripcion[:150]}", "gasto", g.id, current_user.id).id
+        db.session.commit()
+        flash(f"Pagado: {g.descripcion} por {pesos(valor)}.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(request.form.get("volver") or url_for("gastos"))
+
+
+# ------------------------------------------------------------- inversión inicial (fundación)
+@app.route("/inversion")
+@requiere("admin")
+def inversion():
+    cfg = config()
+    neta = rpt.resumen(cfg.fecha_apertura, ahora().date())["neta"] if cfg.fecha_apertura else None
+    r = invmod.resumen_fundacion(cfg, neta)
+    return render_template("inversion.html", r=r, categorias=CATEGORIAS_INVERSION, tipos=TIPOS_INVERSION,
+                           hoy=ahora().date(), medios=[m.nombre for m in MedioPago.query.order_by(MedioPago.orden)])
+
+
+def _partes_conjuntas(f, valor):
+    """Reparto de un pago o aporte conjunto: casillas parte_<socio_id>. Devuelve [(socio, valor)] o un mensaje de error."""
+    partes = []
+    for k, v in f.items():
+        if k.startswith("parte_"):
+            x = round(n(v))
+            if x > 0:
+                so = db.session.get(Socio, int(k[6:]))
+                if so:
+                    partes.append((so, x))
+    if len(partes) < 2:
+        return "En un aporte conjunto escribe la parte de al menos dos socios."
+    if abs(sum(x for _, x in partes) - valor) > 1:
+        return f"Las partes suman {pesos(sum(x for _, x in partes))} y el valor es {pesos(valor)}: deben ser iguales."
+    return partes
+
+
+@app.route("/inversion/registro", methods=["POST"])
+@requiere("admin")
+def inversion_registro():
+    f = request.form
+    i = get_or_404(Inversion, int(f["id"])) if f.get("id") else Inversion(usuario_id=current_user.id)
+    concepto = (f.get("concepto") or "").strip()[:200]
+    valor = round(n(f.get("valor")))
+    if len(concepto) < 3 or valor <= 0 or f.get("categoria") not in CATEGORIAS_INVERSION:
+        flash("Escribe el concepto, el valor y la categoría.", "err")
+        return redirect(url_for("inversion"))
+    i.concepto, i.valor, i.categoria = concepto, valor, f["categoria"]
+    i.tipo = f.get("tipo") if f.get("tipo") in TIPOS_INVERSION else CATEGORIAS_INVERSION[i.categoria]
+    i.fecha = _fecha(f.get("fecha")) or ahora().date()
+    if f.get("socio_id") == "varios":
+        partes = _partes_conjuntas(f, valor)
+        if isinstance(partes, str):
+            flash(partes, "err")
+            return redirect(url_for("inversion"))
+        i.socio_id = None
+        i.pagos = [InversionPago(socio=so, valor=x) for so, x in partes]
+    else:
+        i.socio_id = int(f.get("socio_id") or 0) or None
+        i.pagos = []
+    i.proveedor = (f.get("proveedor") or "").strip()[:120] or None
+    i.medio = (f.get("medio") or "").strip()[:60] or None
+    i.nota = (f.get("nota") or "").strip()[:300] or None
+    nuevos = []
+    for arch in request.files.getlist("soporte"):
+        if not arch or not arch.filename:
+            continue
+        datos = arch.read()
+        nombre = os.path.basename(arch.filename)[:160]
+        if arch.filename.lower().endswith(".pdf"):
+            if len(datos) > 5 * 1024 * 1024:
+                flash(f"El PDF «{nombre}» pasa de 5 MB: no se guardó.", "err")
+                continue
+            nuevos.append(InversionSoporte(nombre=nombre, mime="application/pdf", datos=datos))
+        else:
+            try:
+                nuevos.append(InversionSoporte(nombre=nombre, mime="image/jpeg", datos=procesar_imagen(BytesIO(datos), 1600)))
+            except ErrorNegocio:
+                flash(f"No pude leer «{nombre}». Usa fotos (JPG, PNG) o PDF.", "err")
+    i.soportes.extend(nuevos)
+    editado = bool(i.id)
+    db.session.add(i)
+    db.session.commit()
+    flash(f"{'Actualizado' if editado else 'Registrado'}: {i.concepto} por {pesos(i.valor)}.", "ok")
+    return redirect(url_for("inversion"))
+
+
+@app.route("/inversion/<int:iid>/anular", methods=["POST"])
+@requiere("admin")
+def inversion_anular(iid):
+    i = get_or_404(Inversion, iid)
+    i.anulado = True
+    db.session.commit()
+    flash(f"Se quitó «{i.concepto}» de la inversión inicial.", "ok")
+    return redirect(url_for("inversion"))
+
+
+@app.route("/inversion/<int:iid>/soporte")
+@requiere("admin")
+def inversion_soporte(iid):
+    """Primer soporte del registro (para enlaces viejos y el Excel)."""
+    i = get_or_404(Inversion, iid)
+    if i.soportes:
+        return redirect(url_for("inversion_soporte_ver", sid=i.soportes[0].id))
+    if not i.soporte:
+        abort(404)
+    ext = "pdf" if i.soporte_mime == "application/pdf" else "jpg"
+    return send_file(BytesIO(i.soporte), mimetype=i.soporte_mime, download_name=f"soporte_{i.id}.{ext}")
+
+
+@app.route("/inversion/soporte/<int:sid>")
+@requiere("admin")
+def inversion_soporte_ver(sid):
+    s = get_or_404(InversionSoporte, sid)
+    ext = "pdf" if s.mime == "application/pdf" else "jpg"
+    nombre = s.nombre if s.nombre and s.nombre.lower().endswith("." + ext) else f"soporte_{s.inversion_id}_{s.id}.{ext}"
+    return send_file(BytesIO(s.datos), mimetype=s.mime, download_name=nombre)
+
+
+@app.route("/inversion/soporte/<int:sid>/quitar", methods=["POST"])
+@requiere("admin")
+def inversion_soporte_quitar(sid):
+    s = get_or_404(InversionSoporte, sid)
+    db.session.delete(s)
+    db.session.commit()
+    flash("Soporte quitado.", "ok")
+    return redirect(url_for("inversion"))
+
+
+@app.route("/inversion/aporte", methods=["POST"])
+@requiere("admin")
+def inversion_aporte():
+    f = request.form
+    if f.get("anular"):
+        a = get_or_404(AporteSocio, int(f["anular"]))
+        a.anulado = True
+        db.session.commit()
+        flash("Aporte anulado.", "ok")
+        return redirect(url_for("inversion"))
+    valor = round(n(f.get("valor")))
+    if f.get("socio_id") == "varios" and not f.get("id"):   # aporte conjunto: una parte (y un recibo) por socio
+        partes = _partes_conjuntas(f, valor) if valor > 0 else "Escribe el valor del aporte."
+        if isinstance(partes, str):
+            flash(partes, "err")
+            return redirect(url_for("inversion"))
+        grupo = secrets.token_hex(6)
+        hechos = []
+        for so, x in partes:
+            ap = AporteSocio(fecha=_fecha(f.get("fecha")) or ahora().date(), socio=so, valor=x, grupo=grupo,
+                             medio=(f.get("medio") or "").strip()[:60] or None, numero=_siguiente("sig_aporte"),
+                             nota=(f.get("nota") or "").strip()[:200] or None, usuario_id=current_user.id)
+            db.session.add(ap)
+            hechos.append(ap)
+        db.session.commit()
+        flash(f"Aporte conjunto por {pesos(valor)} registrado: " + ", ".join(f"{a.folio} {a.socio.nombre} {pesos(a.valor)}" for a in hechos)
+              + ". Cada socio tiene su recibo.", "ok")
+        return redirect(url_for("aporte_recibo", aid=hechos[0].id))
+    socio = db.session.get(Socio, int(f.get("socio_id") or 0) if (f.get("socio_id") or "").isdigit() else 0)
+    if not socio or valor <= 0:
+        flash("Elige el socio y escribe el valor del aporte.", "err")
+        return redirect(url_for("inversion"))
+    if f.get("id"):   # editar un aporte (conserva su número de recibo)
+        ap = get_or_404(AporteSocio, int(f["id"]))
+        ap.socio, ap.valor = socio, valor
+        ap.fecha = _fecha(f.get("fecha")) or ap.fecha
+        ap.medio = (f.get("medio") or "").strip()[:60] or None
+        ap.nota = (f.get("nota") or "").strip()[:200] or None
+        db.session.commit()
+        flash(f"Aporte {ap.folio} actualizado: {socio.nombre} · {pesos(valor)}. El recibo ya muestra los datos nuevos.", "ok")
+        return redirect(url_for("aporte_recibo", aid=ap.id))
+    ap = AporteSocio(fecha=_fecha(f.get("fecha")) or ahora().date(), socio=socio, valor=valor,
+                     medio=(f.get("medio") or "").strip()[:60] or None, numero=_siguiente("sig_aporte"),
+                     nota=(f.get("nota") or "").strip()[:200] or None, usuario_id=current_user.id)
+    db.session.add(ap)
+    db.session.commit()
+    flash(f"Aporte {ap.folio} de {socio.nombre} por {pesos(valor)} registrado.", "ok")
+    return redirect(url_for("aporte_recibo", aid=ap.id))
+
+
+def _datos_aporte(ap):
+    r = invmod.resumen_fundacion(config())
+    fila = next((x for x in r["por_socio"] if x["socio"].id == ap.socio_id), None)
+    return (fila["total"] if fila else ap.valor), (fila["pct"] if fila else 0)
+
+
+def _filtros_aportes():
+    socio_id = int(request.args.get("socio") or 0) or None
+    return _fecha(request.args.get("desde")), _fecha(request.args.get("hasta")), socio_id
+
+
+@app.route("/inversion/aportes/reporte")
+@requiere("admin")
+def aportes_reporte():
+    desde, hasta, socio_id = _filtros_aportes()
+    r = invmod.reporte_aportes(config(), desde, hasta, socio_id)
+    return render_template("aportes_reporte.html", r=r, socios=Socio.query.order_by(Socio.nombre).all(),
+                           desde=desde, hasta=hasta, socio_id=socio_id)
+
+
+@app.route("/inversion/aportes/reporte.<fmt>")
+@requiere("admin")
+def aportes_reporte_archivo(fmt):
+    desde, hasta, socio_id = _filtros_aportes()
+    cfg = config()
+    r = invmod.reporte_aportes(cfg, desde, hasta, socio_id)
+    nombre = f"Aportes_socios_{ahora().date():%Y%m%d}"
+    if fmt == "pdf":
+        sencillo = request.args.get("modo") == "sencillo"
+        buf = exportar.aportes_pdf(r, cfg, os.path.join(app.root_path, "static", "logo.webp"), sencillo=sencillo)
+        return send_file(buf, mimetype="application/pdf", download_name=f"{nombre}{'_listado' if sencillo else ''}.pdf",
+                         as_attachment=request.args.get("descargar") == "1")
+    if fmt == "xlsx":
+        sencillo = request.args.get("modo") == "sencillo"
+        return send_file(exportar.aportes_excel(r, cfg, sencillo=sencillo), as_attachment=True,
+                         download_name=f"{nombre}{'_listado' if sencillo else ''}.xlsx",
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    abort(404)
+
+
+@app.route("/inversion/aporte/<int:aid>/recibo")
+@requiere("admin")
+def aporte_recibo(aid):
+    ap = get_or_404(AporteSocio, aid)
+    total, pct = _datos_aporte(ap)
+    tel = re.sub(r"\D", "", ap.socio.telefono or "")
+    if len(tel) == 10:
+        tel = "57" + tel
+    return render_template("aporte_recibo.html", ap=ap, total=total, pct=pct, tel=tel, letras=invmod.en_letras(ap.valor))
+
+
+@app.route("/inversion/aporte/<int:aid>/recibo.png")
+@requiere("admin")
+def aporte_recibo_png(aid):
+    ap = get_or_404(AporteSocio, aid)
+    total, pct = _datos_aporte(ap)
+    base = os.path.join(app.root_path, "static")
+    png = invmod.recibo_aporte_png(ap, config(), total, pct, os.path.join(base, "logo.webp"), os.path.join(base, "fonts"))
+    r = send_file(BytesIO(png), mimetype="image/png", download_name=f"Recibo_{ap.folio}.png",
+                  as_attachment=request.args.get("descargar") == "1")
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/inversion/aporte/<int:aid>/ticket")
+@requiere("admin")
+def aporte_ticket(aid):
+    ap = get_or_404(AporteSocio, aid)
+    total, pct = _datos_aporte(ap)
+    return render_template("ticket_aporte.html", ap=ap, total=total, pct=pct, letras=invmod.en_letras(ap.valor),
+                           auto=request.args.get("imprimir") == "1")
+
+
+@app.route("/inversion/socio", methods=["POST"])
+@requiere("admin")
+def inversion_socio():
+    f = request.form
+    s = get_or_404(Socio, int(f["id"])) if f.get("id") else Socio()
+    nombre = (f.get("nombre") or "").strip()[:120]
+    if len(nombre) < 3:
+        flash("Escribe el nombre del socio.", "err")
+        return redirect(url_for("inversion"))
+    s.nombre = nombre
+    s.documento = (f.get("documento") or "").strip()[:30] or None
+    s.telefono = (f.get("telefono") or "").strip()[:30] or None
+    s.pareja = (f.get("pareja") or "").strip()[:80] or None
+    s.activo = not f.get("retirado")
+    db.session.add(s)
+    db.session.commit()
+    flash(f"Socio {s.nombre} guardado.", "ok")
+    return redirect(url_for("inversion"))
+
+
+@app.route("/inversion/apertura", methods=["POST"])
+@requiere("admin")
+def inversion_apertura():
+    cfg = config()
+    cfg.fecha_apertura = _fecha(request.form.get("fecha_apertura"))
+    db.session.commit()
+    flash("Fecha de apertura guardada.", "ok")
+    return redirect(url_for("inversion"))
+
+
+@app.route("/inversion/excel")
+@requiere("admin")
+def inversion_excel():
+    cfg = config()
+    neta = rpt.resumen(cfg.fecha_apertura, ahora().date())["neta"] if cfg.fecha_apertura else None
+    buf = exportar.inversion_excel(invmod.resumen_fundacion(cfg, neta), cfg, url_for("inversion_soporte", iid=0, _external=True))
+    return send_file(buf, as_attachment=True, download_name=f"inversion_inicial_{ahora().date():%Y%m%d}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.route("/gastos/<int:gid>/anular", methods=["POST"])
+@requiere("admin")
+def gasto_anular(gid):
+    g = get_or_404(Gasto, gid)
+    if not g.anulado:
+        try:
+            anular_mov_caja(g.mov_caja_id, current_user.id, f"Reverso gasto: {g.descripcion[:150]}")
+            g.anulado = True
+            db.session.commit()
+            flash("Gasto anulado.", "ok")
+        except ErrorNegocio as e:
+            db.session.rollback()
+            errores_flash(e)
+    return redirect(url_for("gastos"))
+
+
+# ============================================================== reportes
+@app.route("/reportes/inventario")
+@requiere("bodega")
+def indicadores_inventario():
+    hoy = ahora().date()
+    desde = _fecha(request.args.get("desde"), hoy - timedelta(days=89))
+    hasta = _fecha(request.args.get("hasta"), hoy)
+    return render_template("indicadores.html", r=rpt.indicadores(desde, hasta), desde=desde, hasta=hasta)
+
+
+@app.route("/reportes")
+@requiere("admin")
+def reportes():
+    desde, hasta = periodo()
+    r = rpt.resumen(desde, hasta)
+    prods = Producto.query.filter_by(activo=True).all()
+    por_cat = defaultdict(float)
+    for p in prods:
+        por_cat[p.categoria.nombre if p.categoria else "Sin categoría"] += p.valor_inventario
+    ini, fin = rango_dt(desde, hasta)
+    por_vendedor = defaultdict(lambda: [0, 0.0, 0.0])
+    for v in r["ventas"]:
+        vend = v.vendedor or v.usuario
+        k = vend.nombre if vend else "—"
+        por_vendedor[k][0] += 1
+        por_vendedor[k][1] += v.neto
+        por_vendedor[k][2] += v.ganancia
+    serie = [(d.strftime("%d/%m"), round(v), round(u)) for d, v, u in r["serie"]]
+    return render_template("reportes.html", serie=serie, r=r, desde=desde, hasta=hasta, top=rpt.top_productos(desde, hasta, 20),
+                           quietos=rpt.sin_movimiento(), valor_inv=sum(p.valor_inventario for p in prods),
+                           por_cat=sorted(por_cat.items(), key=lambda x: -x[1]),
+                           por_vendedor=sorted(por_vendedor.items(), key=lambda x: -x[1][1]),
+                           tienda=sum(v.neto for v in r["ventas"] if v.origen == "tienda"),
+                           preventa=sum(v.neto for v in r["ventas"] if v.origen == "preventa"))
+
+
+@app.route("/reportes/excel")
+@requiere("admin")
+def reportes_excel():
+    desde, hasta = periodo()
+    return send_file(rpt.excel(desde, hasta, config()), as_attachment=True,
+                     download_name=f"reporte_{desde:%Y%m%d}_{hasta:%Y%m%d}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ============================================================== usuarios
+@app.route("/usuarios")
+@requiere("admin")
+def usuarios():
+    return render_template("usuarios.html", usuarios=Usuario.query.order_by(Usuario.activo.desc(), Usuario.nombre).all())
+
+
+@app.route("/usuarios/nuevo", methods=["GET", "POST"])
+@app.route("/usuarios/<int:uid>/editar", methods=["GET", "POST"])
+@requiere("admin")
+def usuario_form(uid=None):
+    u = get_or_404(Usuario, uid) if uid else Usuario(rol="cajero", activo=True)
+    if request.method == "POST":
+        f = request.form
+        u.nombre = (f.get("nombre") or "").strip()[:120]
+        u.usuario = (f.get("usuario") or "").strip().lower()[:60]
+        rol = f.get("rol") if f.get("rol") in ROLES else "cajero"
+        activo = bool(f.get("activo")) if uid else True
+        clave = f.get("clave") or ""
+        errores = []
+        if len(u.nombre) < 2 or len(u.usuario) < 3:
+            errores.append("Escribe el nombre y un usuario de al menos 3 letras.")
+        with db.session.no_autoflush:
+            duplicado = (Usuario.query.filter(Usuario.usuario == u.usuario, Usuario.id != (u.id or 0))
+                         .execution_options(todas_empresas=True).first())
+        if duplicado:
+            errores.append("Ese usuario ya existe (puede ser de otro almacén). Prueba con otro, ej. «"
+                           + (g.empresa.slug if g.get("empresa") else "almacen") + "." + (u.usuario or "usuario") + "».")
+        if not uid and len(clave) < 6:
+            errores.append("La clave debe tener al menos 6 caracteres.")
+        if uid and clave and len(clave) < 6:
+            errores.append("La clave debe tener al menos 6 caracteres.")
+        if u.rol == "superadmin":
+            abort(404)
+        if u.id == current_user.id and (rol != "admin" or not activo):
+            errores.append("No puedes quitarte a ti mismo el rol de administrador ni desactivarte.")
+        if errores:
+            for m in errores:
+                flash(m, "err")
+            db.session.rollback()
+        else:
+            u.rol, u.activo = rol, activo
+            if clave:
+                u.set_password(clave)
+            db.session.add(u)
+            db.session.commit()
+            flash("Usuario guardado.", "ok")
+            return redirect(url_for("usuarios"))
+    return render_template("usuario_form.html", u=u)
+
+
+# ========================================================= configuración
+@app.route("/socios/<token>")
+def socios_reporte(token):
+    """Reporte de solo consulta para los socios: enlace secreto, sin usuario ni clave."""
+    import socios as rep_socios
+    c0 = Config.query.filter(Config.socios_token == token).execution_options(todas_empresas=True).first()
+    if c0 is None:
+        abort(404)
+    _activar_empresa(c0.empresa_id)
+    cfg = config()
+    if not (cfg.socios_activo and cfg.socios_token and secrets.compare_digest(token, cfg.socios_token)):
+        abort(404)
+    d = rep_socios.datos(cfg, request.args.get("p", "hoy"), request.args.get("desde"), request.args.get("hasta"))
+    try:
+        cfg.socios_visitas = (cfg.socios_visitas or 0) + 1
+        cfg.socios_ultima = ahora()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+    resp = Response(render_template("socios_reporte.html", d=d, token=token, PERIODOS=rep_socios.PERIODOS))
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@app.route("/configuracion", methods=["GET", "POST"])
+@requiere("admin")
+def configuracion():
+    cfg = config()
+    if request.method == "POST":
+        f = request.form
+        sec = f.get("seccion")
+        if sec == "negocio":
+            cfg.nombre = (f.get("nombre") or "").strip()[:120] or (g.empresa.nombre if g.get("empresa") else "Mi almacén")
+            for campo, largo in (("eslogan", 160), ("nit", 30), ("direccion", 200), ("ciudad", 80), ("telefono", 40),
+                                 ("email", 120), ("mensaje_recibo", 300)):
+                setattr(cfg, campo, (f.get(campo) or "").strip()[:largo] or None)
+            cfg.whatsapp = "".join(ch for ch in (f.get("whatsapp") or "") if ch.isdigit())[:15] or None
+            cfg.ancho_ticket = 58 if f.get("ancho_ticket") == "58" else 80
+            coords = leer_coordenadas(f.get("ubicacion"))
+            if coords:
+                cfg.lat, cfg.lng = coords
+            elif not (f.get("ubicacion") or "").strip():
+                cfg.lat = cfg.lng = None
+            logo = request.files.get("logo")
+            if logo and logo.filename:
+                try:
+                    cfg.logo = procesar_imagen(logo, 500)
+                    cfg.logo_mime = "image/jpeg"
+                    cfg.logo_v = (cfg.logo_v or 0) + 1
+                except ErrorNegocio as e:
+                    errores_flash(e)
+            if f.get("quitar_logo"):
+                cfg.logo = None
+                cfg.logo_v = (cfg.logo_v or 0) + 1
+            cfg.color_acento = _hex(f.get("color_acento"), cfg.color_acento or "#d7141a")
+            cfg.color_nav = _hex(f.get("color_nav"), cfg.color_nav or "#121212")
+            cfg.logo_redondo = bool(f.get("logo_redondo"))
+        elif sec == "ventas":
+            cfg.cobra_iva = bool(f.get("cobra_iva"))
+            cfg.iva_defecto = pct(f.get("iva_defecto"), 19)
+            cfg.permitir_sin_stock = bool(f.get("permitir_sin_stock"))
+            cfg.margen_detal = pct(f.get("margen_detal"), 35)
+            cfg.margen_mayor = pct(f.get("margen_mayor"), 20)
+            cfg.margen_taller = pct(f.get("margen_taller"), 25)
+        elif sec == "tienda":
+            cfg.tienda_activa = bool(f.get("tienda_activa"))
+            cfg.tienda_muestra_agotados = bool(f.get("tienda_muestra_agotados"))
+            cfg.tienda_mensaje = (f.get("tienda_mensaje") or "").strip()[:300] or None
+            cfg.tienda_envio = (f.get("tienda_envio") or "").strip()[:300] or None
+            cfg.reserva_horas = max(int(n(f.get("reserva_horas"), 48)), 1)
+        elif sec == "socios":
+            accion = f.get("accion")
+            if accion == "nuevo" or (accion == "activar" and not cfg.socios_token):
+                cfg.socios_token = secrets.token_urlsafe(24)
+                cfg.socios_activo = True
+            elif accion == "activar":
+                cfg.socios_activo = True
+            elif accion == "desactivar":
+                cfg.socios_activo = False
+            db.session.commit()
+            flash({"nuevo": "Enlace nuevo generado: el anterior ya no funciona. Compártelo otra vez con los socios.",
+                   "activar": "Enlace para socios activado.", "desactivar": "Enlace para socios desactivado: ya nadie puede abrirlo."}
+                  .get(accion, "Listo."), "ok")
+            return redirect(url_for("configuracion") + "#socios")
+        elif sec == "fe":
+            cfg.fe_activa = bool(f.get("fe_activa"))
+            try:
+                cfg.fe_desde = datetime.strptime(f.get("fe_desde") or "", "%Y-%m-%d").date()
+            except ValueError:
+                cfg.fe_desde = cfg.fe_desde or (ahora().date() if cfg.fe_activa else None)
+            cfg.fe_url = (f.get("fe_url") or "").strip()[:200] or None
+            cfg.fe_uvt = n(f.get("fe_uvt"), cfg.fe_uvt or 52374)
+            cfg.fe_tope_uvt = n(f.get("fe_tope_uvt"), cfg.fe_tope_uvt or 3500)
+            cfg.fe_aviso_pct = pct(f.get("fe_aviso_pct"), cfg.fe_aviso_pct or 80)
+        elif sec == "nomina":
+            cfg.smmlv = n(f.get("smmlv"), cfg.smmlv)
+            cfg.aux_transporte = n(f.get("aux_transporte"), cfg.aux_transporte)
+            cfg.nom_arl_pct = pct(f.get("nom_arl_pct"), cfg.nom_arl_pct)
+            cfg.nom_salud_empleador = bool(f.get("nom_salud_empleador"))
+        elif sec == "medio":
+            mid = f.get("id")
+            m = db.session.get(MedioPago, int(mid)) if (mid or "").isdigit() else MedioPago()
+            nombre = (f.get("nombre") or "").strip()[:60]
+            if not nombre:
+                flash("Escribe el nombre del medio de pago.", "err")
+                return redirect(url_for("configuracion") + "#medios")
+            m.nombre = nombre
+            if not m.es_efectivo or m.id is None:
+                m.tipo = f.get("tipo") if f.get("tipo") in TIPOS_MEDIO and f.get("tipo") != "efectivo" else "transferencia"
+            m.detalle = (f.get("detalle") or "").strip()[:160] or None
+            m.orden = int(n(f.get("orden"), 10))
+            m.activo = True if m.es_efectivo else bool(f.get("activo"))
+            db.session.add(m)
+            db.session.commit()
+            flash("Medio de pago guardado.", "ok")
+            return redirect(url_for("configuracion") + "#medios")
+        db.session.commit()
+        flash("Configuración guardada.", "ok")
+        return redirect(url_for("configuracion") + "#" + (sec or ""))
+    return render_template("configuracion.html", medios=MedioPago.query.order_by(MedioPago.orden, MedioPago.id).all(),
+                           categorias=Categoria.query.order_by(Categoria.nombre).all(),
+                           conteo_cat={c: n_ for c, n_ in db.session.query(Producto.categoria_id, db.func.count(Producto.id))
+                                       .group_by(Producto.categoria_id).all()})
+
+
+# ============================================================== preventa
+def leer_coordenadas(texto):
+    """Saca lat,lng de «7.89, -72.50», de un enlace largo de Google Maps (@lat,lng o q=lat,lng)."""
+    import re
+    t = (texto or "").strip()
+    if not t:
+        return None
+    for patron in (r"@(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)", r"[?&](?:q|query|ll|destination)=(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)",
+                   r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)", r"^(-?\d{1,2}\.\d+)\s*[,;]\s*(-?\d{1,3}\.\d+)$"):
+        m = re.search(patron, t)
+        if m:
+            lat, lng = float(m.group(1)), float(m.group(2))
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                return lat, lng
+    return None
+
+
+def maps_lugar(c):
+    return "https://www.google.com/maps/search/?api=1&query=" + quote(c.destino_maps) if c.destino_maps else ""
+
+
+def maps_llegar(c):
+    return ("https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=" + quote(c.destino_maps)
+            if c.destino_maps else "")
+
+
+def origen_local():
+    cfg = config()
+    if cfg.lat is not None and cfg.lng is not None:
+        return f"{cfg.lat:.6f},{cfg.lng:.6f}"
+    return ", ".join(x for x in (cfg.direccion, cfg.ciudad) if x)
+
+
+def maps_tramos(clientes, desde_local=True):
+    """Google Maps admite hasta 9 paradas intermedias por enlace: se parte la ruta en tramos."""
+    paradas = [c.destino_maps for c in clientes if c.destino_maps]
+    if not paradas:
+        return []
+    tramos, origen = [], (origen_local() if desde_local else "")
+    for i in range(0, len(paradas), 10):
+        grupo = paradas[i:i + 10]
+        url = "https://www.google.com/maps/dir/?api=1&travelmode=driving"
+        if origen:
+            url += "&origin=" + quote(origen)
+        url += "&destination=" + quote(grupo[-1])
+        if len(grupo) > 1:
+            url += "&waypoints=" + quote("|".join(grupo[:-1]))
+        tramos.append({"url": url, "desde": i + 1, "hasta": i + len(grupo)})
+        origen = grupo[-1]
+    return tramos
+
+
+def distancia(a, b):
+    from math import asin, cos, radians, sin, sqrt
+    la1, lo1, la2, lo2 = map(radians, (a[0], a[1], b[0], b[1]))
+    h = sin((la2 - la1) / 2) ** 2 + cos(la1) * cos(la2) * sin((lo2 - lo1) / 2) ** 2
+    return 12742 * asin(sqrt(h))
+
+
+def ordenar_por_cercania(clientes):
+    """Vecino más cercano desde el local: sencillo y suficiente para una ruta de barrio."""
+    cfg = config()
+    con = [c for c in clientes if c.tiene_ubicacion]
+    sin = [c for c in clientes if not c.tiene_ubicacion]
+    actual = (cfg.lat, cfg.lng) if cfg.lat is not None else ((con[0].lat, con[0].lng) if con else None)
+    orden = []
+    while con:
+        sig = min(con, key=lambda c: distancia(actual, (c.lat, c.lng)))
+        orden.append(sig)
+        con.remove(sig)
+        actual = (sig.lat, sig.lng)
+    return orden + sin
+
+
+def ruta_json(clientes):
+    return [{"id": c.id, "n": i + 1, "nombre": c.nombre, "lat": c.lat, "lng": c.lng} for i, c in enumerate(clientes)
+            if c.tiene_ubicacion]
+
+
+def rutas_de(usuario):
+    q = Ruta.query.filter_by(activa=True)
+    if not usuario.puede("admin"):
+        q = q.filter(Ruta.usuario_id == usuario.id)
+    return q.order_by(Ruta.dia.is_(None), Ruta.dia, Ruta.nombre).all()
+
+
+@app.route("/preventa")
+@requiere("preventista")
+def mi_ruta():
+    rutas = rutas_de(current_user)
+    hoy = ahora()
+    ruta = None
+    if request.args.get("ruta", type=int):
+        ruta = next((r for r in rutas if r.id == request.args.get("ruta", type=int)), None)
+    if ruta is None:
+        ruta = next((r for r in rutas if r.dia == hoy.weekday()), None) or (rutas[0] if rutas else None)
+    clientes = ruta.clientes_orden() if ruta else []
+    ini = datetime.combine(hoy.date(), datetime.min.time())
+    visitas_hoy = {}
+    for v in Visita.query.filter(Visita.fecha >= ini, Visita.usuario_id == current_user.id).order_by(Visita.fecha).all():
+        visitas_hoy[v.cliente_id] = v
+    saldos = defaultdict(float)
+    for v in Venta.query.filter(Venta.estado == "credito", Venta.cliente_id.in_([c.id for c in clientes] or [0])).all():
+        saldos[v.cliente_id] += v.saldo
+    ultima = {}
+    for cid, f in (db.session.query(Venta.cliente_id, db.func.max(Venta.fecha))
+                   .filter(Venta.estado != "anulada", Venta.cliente_id.in_([c.id for c in clientes] or [0]))
+                   .group_by(Venta.cliente_id).all()):
+        ultima[cid] = (hoy - f).days
+    pendientes = [c for c in clientes if c.id not in visitas_hoy]
+    return render_template("preventa_ruta.html", rutas=rutas, ruta=ruta, clientes=clientes, visitas=visitas_hoy,
+                           saldos=saldos, ultima=ultima, tramos=maps_tramos(pendientes), tramos_todo=maps_tramos(clientes),
+                           lugar=maps_lugar, llegar=maps_llegar, wa=wa_link, resultados=RESULTADOS_VISITA,
+                           puntos=ruta_json(clientes), hoy=hoy, DIAS=DIAS,
+                           pedidos_hoy=Pedido.query.filter(Pedido.vendedor_id == current_user.id, Pedido.fecha >= ini)
+                           .filter(Pedido.estado != "cancelado").all())
+
+
+@app.route("/preventa/visita", methods=["POST"])
+@requiere("preventista")
+def preventa_visita():
+    c = get_or_404(Cliente, int(request.form.get("cliente_id") or 0))
+    try:
+        registrar_visita(current_user, c, request.form.get("resultado"), request.form.get("nota"),
+                         pct(request.form.get("lat"), None), pct(request.form.get("lng"), None))
+        db.session.commit()
+        flash(f"Visita a {c.nombre} registrada.", "ok")
+    except ErrorNegocio as e:
+        db.session.rollback()
+        errores_flash(e)
+    return redirect(url_for("mi_ruta", ruta=request.form.get("ruta_id")) + f"#c{c.id}")
+
+
+@app.route("/preventa/cliente/<int:cid>/ubicacion", methods=["POST"])
+@requiere("preventista")
+def preventa_ubicacion(cid):
+    c = get_or_404(Cliente, cid)
+    d = request.get_json(silent=True) or {}
+    try:
+        lat, lng = float(d.get("lat")), float(d.get("lng"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, errores=["No llegó la ubicación."]), 400
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return jsonify(ok=False, errores=["Ubicación inválida."]), 400
+    c.lat, c.lng = lat, lng
+    db.session.commit()
+    return jsonify(ok=True)
+
+
+@app.route("/preventa/cliente/<int:cid>/pedido")
+@requiere("preventista")
+def preventa_pedido_form(cid):
+    c = get_or_404(Cliente, cid)
+    ruta_id = request.args.get("ruta", type=int)
+    return render_template("preventa_pedido.html", c=c, ruta_id=ruta_id, saldo=saldo_cliente(c))
+
+
+@app.route("/preventa/productos")
+@requiere("preventista")
+def preventa_productos():
+    lista = request.args.get("lista") if request.args.get("lista") in LISTAS_PRECIO else "detal"
+    reservado = reservado_por_producto()
+    out = []
+    for p in buscar_productos(request.args.get("q"), 30):
+        d = producto_json(p, reservado)
+        d["precio"] = p.precio(lista)
+        d["disp"] = p.disponible(reservado)
+        out.append(d)
+    return jsonify(out)
+
+
+@app.route("/preventa/pedido", methods=["POST"])
+@requiere("preventista")
+def preventa_pedido():
+    d = request.get_json(silent=True) or {}
+    c = db.session.get(Cliente, int(d.get("cliente_id") or 0))
+    try:
+        ped = crear_pedido_preventa(current_user, c, d.get("items"), d.get("nota"), d.get("lat"), d.get("lng"))
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, errores=e.errores), 400
+    return jsonify(ok=True, folio=ped.folio, total=ped.total,
+                   url=url_for("mi_ruta", ruta=d.get("ruta_id")) + f"#c{c.id}",
+                   wa=wa_link(c.telefono, f"Hola {c.nombre}, te saluda {current_user.nombre} de {config().nombre}. "
+                                          f"Tu pedido {ped.folio} por {pesos(ped.total)} quedó registrado. ¡Gracias!")
+                   if c.telefono else "")
+
+
+@app.route("/preventa/mis-pedidos")
+@requiere("preventista")
+def preventa_mis_pedidos():
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    q = Pedido.query.filter(Pedido.origen == "preventa", Pedido.fecha >= ini, Pedido.fecha < fin)
+    if not current_user.puede("admin"):
+        q = q.filter(Pedido.vendedor_id == current_user.id)
+    lista = q.order_by(Pedido.fecha.desc()).all()
+    return render_template("preventa_mis_pedidos.html", pedidos=lista, desde=desde, hasta=hasta,
+                           total=sum(p.total for p in lista if p.estado != "cancelado"),
+                           confirmado=sum(p.total for p in lista if p.estado == "confirmado"))
+
+
+@app.route("/preventa/cliente-nuevo", methods=["GET", "POST"])
+@requiere("preventista")
+def preventa_cliente_nuevo():
+    rutas = rutas_de(current_user)
+    if request.method == "POST":
+        f = request.form
+        nombre = (f.get("nombre") or "").strip()
+        doc = (f.get("documento") or "").strip()[:30] or None
+        if len(nombre) < 2:
+            flash("Escribe el nombre del local o del cliente.", "err")
+        elif doc and Cliente.query.filter_by(documento=doc).first():
+            flash("Ya existe un cliente con ese documento.", "err")
+        else:
+            ruta_id = int(f.get("ruta_id")) if (f.get("ruta_id") or "").isdigit() else None
+            if ruta_id and ruta_id not in [r.id for r in rutas]:
+                ruta_id = None
+            c = Cliente(nombre=nombre[:140], documento=doc, telefono=(f.get("telefono") or "").strip()[:40] or None,
+                        direccion=(f.get("direccion") or "").strip()[:200] or None,
+                        barrio=(f.get("barrio") or "").strip()[:80] or None,
+                        lista=f.get("lista") if f.get("lista") in LISTAS_PRECIO else "taller",
+                        notas=(f.get("notas") or "").strip()[:300] or None, ruta_id=ruta_id,
+                        orden_ruta=(db.session.query(db.func.max(Cliente.orden_ruta)).filter(Cliente.ruta_id == ruta_id)
+                                    .scalar() or 0) + 1 if ruta_id else 0)
+            coords = leer_coordenadas(f.get("ubicacion"))
+            if coords:
+                c.lat, c.lng = coords
+            db.session.add(c)
+            db.session.commit()
+            flash(f"{c.nombre} quedó registrado{' en la ruta' if ruta_id else ''}.", "ok")
+            return redirect(url_for("mi_ruta", ruta=ruta_id) if ruta_id else url_for("mi_ruta"))
+    return render_template("preventa_cliente.html", rutas=rutas)
+
+
+# ------------------------------------------------------------ rutas (admin)
+@app.route("/rutas")
+@requiere("admin")
+def rutas():
+    lista = Ruta.query.order_by(Ruta.activa.desc(), Ruta.dia.is_(None), Ruta.dia, Ruta.nombre).all()
+    return render_template("rutas.html", rutas=lista, sin_ruta=Cliente.query.filter_by(activo=True, ruta_id=None).count())
+
+
+@app.route("/rutas/nueva", methods=["GET", "POST"])
+@app.route("/rutas/<int:rid>/editar", methods=["GET", "POST"])
+@requiere("admin")
+def ruta_form(rid=None):
+    r = get_or_404(Ruta, rid) if rid else Ruta(activa=True)
+    if request.method == "POST":
+        f = request.form
+        r.nombre = (f.get("nombre") or "").strip()[:80]
+        r.dia = int(f.get("dia")) if (f.get("dia") or "").isdigit() and int(f.get("dia")) < 7 else None
+        r.usuario_id = int(f.get("usuario_id")) if (f.get("usuario_id") or "").isdigit() else None
+        r.notas = (f.get("notas") or "").strip()[:300] or None
+        r.activa = bool(f.get("activa")) if rid else True
+        if len(r.nombre) < 2:
+            flash("Escribe el nombre de la ruta (ej. Ruta Norte).", "err")
+        else:
+            db.session.add(r)
+            db.session.commit()
+            flash("Ruta guardada.", "ok")
+            return redirect(url_for("ruta_detalle", rid=r.id))
+    return render_template("ruta_form.html", r=r, DIAS=DIAS,
+                           preventistas=Usuario.query.filter(Usuario.activo.is_(True),
+                                                             Usuario.rol.in_(["preventista", "admin"])).all())
+
+
+@app.route("/rutas/<int:rid>")
+@requiere("admin")
+def ruta_detalle(rid):
+    r = get_or_404(Ruta, rid)
+    clientes = r.clientes_orden()
+    hoy = ahora()
+    hace30 = hoy - timedelta(days=30)
+    ventas30 = defaultdict(float)
+    for v in Venta.query.filter(Venta.fecha >= hace30, Venta.estado != "anulada",
+                                Venta.cliente_id.in_([c.id for c in clientes] or [0])).all():
+        ventas30[v.cliente_id] += v.neto
+    disponibles = Cliente.query.filter(Cliente.activo.is_(True), or_(Cliente.ruta_id.is_(None), Cliente.ruta_id != r.id)) \
+        .order_by(Cliente.nombre).all()
+    return render_template("ruta_detalle.html", r=r, clientes=clientes, ventas30=ventas30, disponibles=disponibles,
+                           tramos=maps_tramos(clientes), lugar=maps_lugar, puntos=ruta_json(clientes),
+                           sin_ubicacion=sum(1 for c in clientes if not c.destino_maps))
+
+
+@app.route("/rutas/<int:rid>/clientes", methods=["POST"])
+@requiere("admin")
+def ruta_clientes(rid):
+    r = get_or_404(Ruta, rid)
+    accion = request.form.get("accion")
+    clientes = r.clientes_orden()
+    if accion == "agregar":
+        ids = [int(x) for x in request.form.getlist("cliente_id") if x.isdigit()]
+        n_ = len(clientes)
+        for c in Cliente.query.filter(Cliente.id.in_(ids or [0])).all():
+            n_ += 1
+            c.ruta_id, c.orden_ruta = r.id, n_
+        flash(f"{len(ids)} cliente(s) agregados a la ruta.", "ok")
+    elif accion in ("subir", "bajar", "quitar"):
+        cid = int(request.form.get("cid") or 0)
+        idx = next((i for i, c in enumerate(clientes) if c.id == cid), None)
+        if idx is not None:
+            if accion == "quitar":
+                clientes[idx].ruta_id = None
+                clientes.pop(idx)
+            else:
+                j = idx - 1 if accion == "subir" else idx + 1
+                if 0 <= j < len(clientes):
+                    clientes[idx], clientes[j] = clientes[j], clientes[idx]
+        for i, c in enumerate(clientes, 1):
+            c.orden_ruta = i
+    elif accion == "cercania":
+        for i, c in enumerate(ordenar_por_cercania(clientes), 1):
+            c.orden_ruta = i
+        flash("Ruta ordenada por cercanía desde el local. Los clientes sin ubicación quedaron al final.", "ok")
+    db.session.commit()
+    return redirect(url_for("ruta_detalle", rid=rid) + "#paradas")
+
+
+@app.route("/preventa/reporte")
+@requiere("admin")
+def preventa_reporte():
+    desde, hasta = periodo()
+    ini, fin = rango_dt(desde, hasta)
+    visitas = Visita.query.filter(Visita.fecha >= ini, Visita.fecha < fin).all()
+    pedidos = Pedido.query.filter(Pedido.origen == "preventa", Pedido.fecha >= ini, Pedido.fecha < fin).all()
+    ventas = Venta.query.filter(Venta.origen == "preventa", Venta.estado != "anulada", Venta.fecha >= ini,
+                                Venta.fecha < fin).all()
+    por = defaultdict(lambda: {"visitas": 0, "con_pedido": 0, "pedidos": 0, "valor_pedidos": 0.0, "ventas": 0.0,
+                               "utilidad": 0.0, "motivos": defaultdict(int)})
+    for v in visitas:
+        d = por[v.usuario.nombre if v.usuario else "—"]
+        d["visitas"] += 1
+        d["con_pedido"] += v.resultado == "pedido"
+        d["motivos"][v.resultado] += 1
+    for p in pedidos:
+        if p.estado != "cancelado":
+            d = por[p.vendedor.nombre if p.vendedor else "—"]
+            d["pedidos"] += 1
+            d["valor_pedidos"] += p.total
+    for v in ventas:
+        d = por[v.vendedor.nombre if v.vendedor else "—"]
+        d["ventas"] += v.neto
+        d["utilidad"] += v.ganancia
+    por_ruta = defaultdict(lambda: {"visitas": 0, "pedidos": 0, "valor": 0.0})
+    for v in visitas:
+        k = v.ruta.nombre if v.ruta else "Sin ruta"
+        por_ruta[k]["visitas"] += 1
+        por_ruta[k]["pedidos"] += v.resultado == "pedido"
+    for p in pedidos:
+        if p.estado != "cancelado":
+            k = p.cliente.ruta.nombre if p.cliente and p.cliente.ruta else "Sin ruta"
+            por_ruta[k]["valor"] += p.total
+    # clientes de ruta que no compran hace más de 30 días
+    hoy = ahora()
+    en_ruta = Cliente.query.filter(Cliente.activo.is_(True), Cliente.ruta_id.isnot(None)).all()
+    ultima = dict(db.session.query(Venta.cliente_id, db.func.max(Venta.fecha)).filter(Venta.estado != "anulada")
+                  .group_by(Venta.cliente_id).all())
+    dormidos = sorted([(c, (hoy - ultima[c.id]).days if c.id in ultima else None) for c in en_ruta
+                       if c.id not in ultima or (hoy - ultima[c.id]).days > 30],
+                      key=lambda x: -(x[1] if x[1] is not None else 9999))[:40]
+    return render_template("preventa_reporte.html", desde=desde, hasta=hasta, por=sorted(por.items()),
+                           por_ruta=sorted(por_ruta.items()), dormidos=dormidos, resultados=RESULTADOS_VISITA,
+                           total_visitas=len(visitas), total_pedidos=sum(1 for p in pedidos if p.estado != "cancelado"),
+                           total_ventas=sum(v.neto for v in ventas))
+
+
+# ========================================================= SoftGest: empresas (multiempresa)
+def sg_requerido(f):
+    @wraps(f)
+    @login_required
+    def envuelta(*a, **kw):
+        if current_user.rol != "superadmin":
+            abort(404)
+        return f(*a, **kw)
+    return envuelta
+
+
+def _por_empresa(q):
+    return dict(q.execution_options(todas_empresas=True).all())
+
+
+def _guardar_marca(cfg, f, archivos):
+    """Logo y colores de la empresa (desde el panel SoftGest)."""
+    for campo in ("color_acento", "color_nav"):
+        if f.get(campo):
+            setattr(cfg, campo, _hex(f.get(campo), getattr(cfg, campo)))
+    arch = archivos.get("logo")
+    if arch and arch.filename:
+        from PIL import Image
+        img = Image.open(arch)
+        img.thumbnail((900, 900))
+        buf = BytesIO()
+        img.save(buf, "PNG", optimize=True)
+        cfg.logo, cfg.logo_mime, cfg.logo_v = buf.getvalue(), "image/png", (cfg.logo_v or 0) + 1
+
+
+@app.route("/softgest")
+@sg_requerido
+def sg_panel():
+    session.pop("soporte_empresa", None)
+    g.empresa = None
+    set_empresa(None)
+    empresas = Empresa.query.order_by(Empresa.creado.desc()).all()
+    nventas = _por_empresa(db.session.query(Venta.empresa_id, db.func.count(Venta.id)).group_by(Venta.empresa_id))
+    ultima = _por_empresa(db.session.query(Venta.empresa_id, db.func.max(Venta.fecha)).group_by(Venta.empresa_id))
+    nprod = _por_empresa(db.session.query(Producto.empresa_id, db.func.count(Producto.id)).group_by(Producto.empresa_id))
+    nusers = _por_empresa(db.session.query(Usuario.empresa_id, db.func.count(Usuario.id)).group_by(Usuario.empresa_id))
+    admins = {}
+    for u in Usuario.query.filter(Usuario.rol == "admin").execution_options(todas_empresas=True).order_by(Usuario.id).all():
+        admins.setdefault(u.empresa_id, u)
+    return render_template("sg_panel.html", empresas=empresas, nventas=nventas, ultima=ultima, nprod=nprod,
+                           nusers=nusers, admins=admins,
+                           cuenta={k: sum(1 for e in empresas if e.estado == k) for k in ESTADOS_EMPRESA},
+                           vencidas=sum(1 for e in empresas if e.bloqueada and e.estado != "suspendida"))
+
+
+@app.route("/softgest/nueva", methods=["GET", "POST"])
+@sg_requerido
+def sg_nueva():
+    f = request.form
+    if request.method == "POST":
+        nombre = (f.get("nombre") or "").strip()[:120]
+        slug = slug_valido(f.get("slug") or nombre)
+        user = (f.get("admin_user") or "").strip().lower()[:60]
+        clave = f.get("admin_password") or ""
+        estado = f.get("estado") if f.get("estado") in ("demo", "activa") else "demo"
+        dias = int(n(f.get("dias"), 15))
+        errores = []
+        if len(nombre) < 2:
+            errores.append("Escribe el nombre de la empresa.")
+        if len(slug) < 2:
+            errores.append("Escribe la dirección corta de la tienda (letras y números).")
+        elif Empresa.query.filter_by(slug=slug).first():
+            errores.append(f"La dirección «{slug}» ya está en uso. Elige otra.")
+        if len(user) < 3 or " " in user:
+            errores.append("Escribe el usuario del administrador (sin espacios, mínimo 3 letras).")
+        elif Usuario.query.filter(Usuario.usuario == user).execution_options(todas_empresas=True).first():
+            errores.append("Ese usuario ya existe. Usa otro (ej. nombre del negocio + .admin).")
+        if len(clave) < 6:
+            errores.append("La clave debe tener al menos 6 caracteres.")
+        if estado == "demo" and dias < 1:
+            errores.append("Indica cuántos días dura la demo.")
+        if errores:
+            for m in errores:
+                flash(m, "err")
+        else:
+            try:
+                emp = Empresa(nombre=nombre, slug=slug, estado=estado, contacto=(f.get("contacto") or "").strip()[:120] or None,
+                              telefono=(f.get("telefono") or "").strip()[:40] or None,
+                              nota=(f.get("nota") or "").strip()[:255] or None,
+                              vence=ahora().date() + timedelta(days=dias) if (estado == "demo" or f.get("con_vencimiento")) else None)
+                db.session.add(emp)
+                db.session.flush()
+                set_empresa(emp.id)
+                semilla_empresa()
+                cfg = config()
+                cfg.nombre = nombre
+                cfg.ciudad = (f.get("ciudad") or "").strip()[:80] or None
+                cfg.whatsapp = "".join(ch for ch in (f.get("telefono") or "") if ch.isdigit())[:20] or None
+                _guardar_marca(cfg, f, request.files)
+                adm = Usuario(usuario=user, nombre=(f.get("admin_nombre") or "Administrador").strip()[:120] or "Administrador",
+                              rol="admin", activo=True)
+                adm.set_password(clave)
+                db.session.add(adm)
+                db.session.commit()
+            except Exception as e:
+                db.session.rollback()
+                flash(f"No se pudo crear la empresa: {e}", "err")
+                return render_template("sg_empresa.html", e=None, f=f, estados=ESTADOS_EMPRESA)
+            finally:
+                set_empresa(None)
+            flash(f"Empresa «{nombre}» creada. Usuario administrador: {user}. Tienda: /t/{slug}/", "ok")
+            return redirect(url_for("sg_panel"))
+    return render_template("sg_empresa.html", e=None, f=f, estados=ESTADOS_EMPRESA)
+
+
+@app.route("/softgest/<int:eid>", methods=["GET", "POST"])
+@sg_requerido
+def sg_empresa(eid):
+    e = db.session.get(Empresa, eid) or abort(404)
+    f = request.form
+    if request.method == "POST":
+        accion = f.get("accion", "guardar")
+        hoy_d = ahora().date()
+        if accion == "guardar":
+            e.nombre = (f.get("nombre") or e.nombre).strip()[:120] or e.nombre
+            e.contacto = (f.get("contacto") or "").strip()[:120] or None
+            e.telefono = (f.get("telefono") or "").strip()[:40] or None
+            e.nota = (f.get("nota") or "").strip()[:255] or None
+            if f.get("estado") in ESTADOS_EMPRESA:
+                e.estado = f.get("estado")
+            e.vence = _fecha(f.get("vence"))
+            set_empresa(e.id)
+            _guardar_marca(config(), f, request.files)
+            set_empresa(None)
+            flash("Cambios guardados.", "ok")
+        elif accion.startswith("extender"):
+            dias = int(accion.split(":")[1])
+            e.vence = max(e.vence or hoy_d, hoy_d) + timedelta(days=dias)
+            if e.estado == "suspendida":
+                e.estado = "demo"
+            flash(f"Acceso extendido hasta el {e.vence.strftime('%d/%m/%Y')}.", "ok")
+        elif accion == "activar":
+            e.estado, e.vence = "activa", None
+            flash(f"«{e.nombre}» activada sin vencimiento.", "ok")
+        elif accion == "suspender":
+            e.estado = "suspendida"
+            flash(f"«{e.nombre}» suspendida: sus usuarios no pueden entrar y la tienda queda cerrada. Los datos se conservan.", "ok")
+        elif accion == "clave":
+            u = db.session.get(Usuario, int(n(f.get("usuario_id"))), execution_options={"todas_empresas": True})
+            clave = f.get("nueva_clave") or ""
+            if not u or u.empresa_id != e.id or len(clave) < 6:
+                flash("Elige el usuario y escribe una clave de al menos 6 caracteres.", "err")
+            else:
+                u.set_password(clave)
+                u.activo = True
+                flash(f"Clave de {u.usuario} cambiada.", "ok")
+        db.session.commit()
+        return redirect(url_for("sg_empresa", eid=eid))
+    usuarios = (Usuario.query.filter(Usuario.empresa_id == eid).execution_options(todas_empresas=True)
+                .order_by(Usuario.rol, Usuario.nombre).all())
+    set_empresa(e.id)
+    cfg_e = config()
+    colores = (cfg_e.color_acento, cfg_e.color_nav, cfg_e.logo_v)
+    set_empresa(None)
+    return render_template("sg_empresa.html", e=e, f=f, estados=ESTADOS_EMPRESA, usuarios=usuarios, colores=colores)
+
+
+@app.route("/softgest/<int:eid>/entrar", methods=["POST"])
+@sg_requerido
+def sg_entrar(eid):
+    e = db.session.get(Empresa, eid) or abort(404)
+    session["soporte_empresa"] = e.id
+    flash(f"Estás dentro de «{e.nombre}» como soporte (con permisos de administrador).", "info")
+    return redirect(url_for("panel"))
+
+
+@app.route("/softgest/salir")
+@sg_requerido
+def sg_salir():
+    session.pop("soporte_empresa", None)
+    return redirect(url_for("sg_panel"))
+
+
+# ========================================================= tienda pública
+def precio_tienda(p):
+    return p.precio_detal
+
+
+@app.route("/")
+def raiz():
+    if current_user.is_authenticated:
+        return redirect(url_for("inicio_usuario"))
+    return redirect(url_for("login"))
+
+
+@app.route("/t/<slug>/")
+def tienda():
+    cfg = config()
+    if not cfg.tienda_activa or g.empresa.bloqueada:
+        return render_template("tienda_cerrada.html"), 200
+    q = (request.args.get("q") or "").strip()
+    cat = request.args.get("cat", type=int)
+    pagina = max(request.args.get("p", 1, type=int), 1)
+    query = Producto.query.filter(Producto.activo.is_(True), Producto.en_tienda.is_(True), Producto.precio_detal > 0)
+    hay = db.or_(Producto.stock > 0, Producto.virtual.is_(True))
+    if not cfg.tienda_muestra_agotados:
+        query = query.filter(hay)
+    if cat:
+        query = query.filter(Producto.categoria_id == cat)
+    palabras = []
+    if q:
+        # código interno exacto (con o sin ceros a la izquierda): directo a la ficha del repuesto
+        if q.isdigit() and len(q) <= 8:
+            exacto = query.filter(Producto.codigo_interno.in_({q, q.zfill(4)})).all()
+            if len(exacto) == 1:
+                return redirect(url_for("tienda_producto", pid=exacto[0].id))
+        mv = re.fullmatch(r"(\d{1,8})\s*-\s*(\d{1,3})", q)   # código de variante: 0001-2
+        if mv:
+            exacto = query.filter(Producto.codigo_interno.in_({mv.group(1), mv.group(1).zfill(4)})).all()
+            if len(exacto) == 1 and exacto[0].modelo_variante(int(mv.group(2))):
+                return redirect(url_for("tienda_producto", pid=exacto[0].id, v=int(mv.group(2))))
+        palabras = normalizar(q).split()[:6]
+        for palabra in palabras:
+            query = query.filter(Producto.busqueda.like(f"%{palabra}%"))
+    orden = request.args.get("orden", "")
+    if orden == "menor":
+        query = query.order_by(Producto.precio_detal)
+    elif orden == "mayor":
+        query = query.order_by(Producto.precio_detal.desc())
+    else:
+        query = query.order_by(Producto.destacado.desc(), hay.desc(), Producto.imagen_v.desc(), Producto.nombre)
+    # cada equivalencia (modelo de moto) sale como una tarjeta propia: mismo repuesto, misma foto y stock
+    items = []
+    for p in query.all():
+        variantes = p.variantes()
+        if not variantes:
+            items.append((p, 0, None, None))
+            continue
+        base = p.texto_base() if palabras else ""
+        for nv, modelo, cod in variantes:
+            if palabras:
+                texto = base + " " + normalizar(modelo)
+                if not all(w in texto for w in palabras):
+                    continue
+            items.append((p, nv, modelo, cod))
+    if palabras and not items:   # la búsqueda pegaba en varias equivalencias a la vez: se muestran todas
+        for p in query.all():
+            items += [(p, nv, mo, cod) for nv, mo, cod in p.variantes()] or [(p, 0, None, None)]
+    total = len(items)
+    por_pagina = 24
+    prods = items[(pagina - 1) * por_pagina: pagina * por_pagina]
+    reservado = reservado_por_producto()
+    cats = (db.session.query(Categoria, db.func.count(Producto.id)).join(Producto, Producto.categoria_id == Categoria.id)
+            .filter(Producto.activo.is_(True), Producto.en_tienda.is_(True)).group_by(Categoria.id)
+            .order_by(Categoria.nombre).all())
+    return render_template("tienda.html", prods=prods, reservado=reservado, q=q, cat=cat, cats=cats, total=total,
+                           pagina=pagina, paginas=max((total + por_pagina - 1) // por_pagina, 1), orden=orden,
+                           medios=MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all())
+
+
+@app.route("/t/<slug>/p/<int:pid>")
+@app.route("/t/<slug>/p/<int:pid>/<int:v>")
+def tienda_producto(pid, v=0):
+    cfg = config()
+    p = db.session.get(Producto, pid)
+    if not cfg.tienda_activa or g.empresa.bloqueada or p is None or not p.activo or not p.en_tienda:
+        abort(404)
+    if v and not p.modelo_variante(v):
+        return redirect(url_for("tienda_producto", pid=pid))
+    reservado = reservado_por_producto()
+    disp = p.disponible(reservado)
+    relacionados = (Producto.query.filter(Producto.activo.is_(True), Producto.en_tienda.is_(True), Producto.id != p.id,
+                                          Producto.categoria_id == p.categoria_id,
+                                          db.or_(Producto.stock > 0, Producto.virtual.is_(True)))
+                    .order_by(Producto.imagen_v.desc()).limit(8).all()) if p.categoria_id else []
+    return render_template("tienda_producto.html", p=p, disp=disp, relacionados=relacionados, reservado=reservado,
+                           var_n=v, var_modelo=p.modelo_variante(v), var_cod=dict((n, c) for n, _, c in p.variantes()).get(v),
+                           medios=MedioPago.query.filter_by(activo=True).order_by(MedioPago.orden).all())
+
+
+@app.route("/t/<slug>/disponible", methods=["POST"])
+def tienda_disponible():
+    """El carrito consulta precio y disponibilidad actuales antes de pedir."""
+    d = request.get_json(silent=True) or {}
+    ids = [int(x) for x in (d.get("ids") or [])[:60] if str(x).isdigit()]
+    reservado = reservado_por_producto()
+    out = {}
+    for p in Producto.query.filter(Producto.id.in_(ids)).all() if ids else []:
+        ok = p.activo and p.en_tienda and p.precio_detal > 0
+        out[p.id] = {"nombre": p.nombre, "codigo": p.codigo, "precio": p.precio_detal if ok else 0,
+                     "disp": p.disponible(reservado) if ok else 0,
+                     "img": url_for("img_producto", pid=p.id, v=p.imagen_v) if p.imagen_v else ""}
+    return jsonify(out)
+
+
+@app.route("/t/<slug>/pedido", methods=["POST"])
+def tienda_pedido():
+    cfg = config()
+    if not cfg.tienda_activa or g.empresa.bloqueada:
+        return jsonify(ok=False, errores=["La tienda está cerrada en este momento."]), 400
+    if not limitar("pedido:" + ip(), 6, 3600):
+        return jsonify(ok=False, errores=["Hiciste muchos pedidos seguidos. Escríbenos por WhatsApp."]), 429
+    d = request.get_json(silent=True) or {}
+    if d.get("web"):  # campo trampa para bots
+        return jsonify(ok=True, url=url_for("tienda"))
+    try:
+        ped = crear_pedido(d, d.get("items"))
+        db.session.commit()
+    except ErrorNegocio as e:
+        db.session.rollback()
+        return jsonify(ok=False, errores=e.errores), 400
+    return jsonify(ok=True, url=url_for("tienda_estado_pedido", token=ped.token))
+
+
+@app.route("/t/<slug>/pedido/<token>")
+def tienda_estado_pedido(token):
+    cfg = config()
+    p = Pedido.query.filter_by(token=token).first_or_404()
+    lineas = [f"Hola {cfg.nombre}, acabo de hacer el pedido *{p.folio}* en la tienda online:", ""]
+    lineas += [f"{cant(i.cantidad)} × {i.nombre} ({i.codigo})" for i in p.items]
+    lineas += ["", f"*Total: {pesos(p.total)}*", f"Entrega: {dict(recoger='Recojo en el local', domicilio='Domicilio', envio='Envío nacional')[p.entrega]}"]
+    if p.direccion:
+        lineas.append(f"Dirección: {p.direccion}{', ' + p.ciudad if p.ciudad else ''}")
+    lineas.append(f"Nombre: {p.nombre}")
+    return render_template("tienda_pedido.html", p=p, vencido=pedido_vencido(p),
+                           wa=wa_link(cfg.whatsapp, "\n".join(lineas)) if cfg.whatsapp else "",
+                           medios=MedioPago.query.filter(MedioPago.activo.is_(True), MedioPago.tipo != "efectivo").order_by(MedioPago.orden).all())
+
+
+@app.route("/sw.js")
+def service_worker():
+    r = send_file(os.path.join(app.static_folder, "sw.js"), mimetype="application/javascript")
+    r.headers["Cache-Control"] = "no-cache"
+    r.headers["Service-Worker-Allowed"] = "/"
+    return r
+
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    """Manifiesto de la app instalable con el nombre, colores e ícono del almacén del usuario."""
+    with open(os.path.join(app.static_folder, "manifest.webmanifest"), encoding="utf-8") as fh:
+        m = json.load(fh)
+    if empresa_id_actual() is not None:
+        cfg = config()
+        m["name"] = m["short_name"] = (cfg.nombre or "MotoControl")[:40]
+        m["description"] = f"Punto de venta, caja, inventario y preventa de {cfg.nombre}"
+        m["theme_color"] = m["background_color"] = _hex(cfg.color_nav, "#121212")
+        if cfg.logo_v:
+            ico = url_for("logo", v=cfg.logo_v, f="c")
+            m["icons"] = [{"src": ico, "sizes": "512x512", "type": cfg.logo_mime or "image/png", "purpose": "any"}] + \
+                [i for i in m["icons"] if i.get("purpose") == "maskable"]
+    r = Response(json.dumps(m, ensure_ascii=False), mimetype="application/manifest+json")
+    r.headers["Cache-Control"] = "no-cache"
+    return r
+
+
+@app.route("/robots.txt")
+def robots():
+    return Response("User-agent: *\nDisallow: /panel\nDisallow: /pos\nDisallow: /r/\nDisallow: /softgest\nAllow: /t/\n",
+                    mimetype="text/plain")
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=int(os.getenv("PORT", 5000)))
