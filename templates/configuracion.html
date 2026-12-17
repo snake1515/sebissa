@@ -7,7 +7,7 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
 </script>{% endblock %}
 {% block content %}
 <div class="page-head"><div><h1>Configuración</h1></div></div>
-<div class="tabs"><a href="#negocio">Negocio</a><a href="#medios">Medios de pago</a><a href="#ventas">Ventas y precios</a><a href="#tienda">Tienda online</a><a href="#socios">Enlace socios</a><a href="#categorias">Categorías</a><a href="#nomina">Nómina</a></div>
+<div class="tabs"><a href="#negocio">Negocio</a><a href="#medios">Medios de pago</a><a href="#ventas">Ventas y precios</a><a href="#guia">Guía de envío</a><a href="#tienda">Tienda online</a><a href="#socios">Enlace socios</a><a href="#categorias">Categorías</a><a href="#nomina">Nómina</a></div>
 <div class="grid g2">
   <form class="card" method="post" enctype="multipart/form-data" id="negocio">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="seccion" value="negocio">
@@ -35,14 +35,16 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
 
   <div class="card" id="medios">
     <h2 style="margin-bottom:4px">Medios de pago</h2>
-    <p class="muted" style="margin-top:0">Cada medio se cuadra por separado al cerrar la caja. El «Detalle» (número de Nequi, cuenta) se muestra en la tienda online.</p>
+    <p class="muted" style="margin-top:0">Cada medio se cuadra por separado al cerrar la caja. El «Detalle» (número de Nequi, cuenta) se muestra en la tienda online. La casilla <b>x1000</b> es el 4x1000 que cobra el banco por cada pago que sale de esa cuenta (BOLD = 4): al pagar desde la caja mayor se registra solo como «Comisiones bancarias».</p>
+    <p class="hint" style="margin-top:0">💡 <b>Crédito</b> y <b>Contraentrega</b> no están aquí porque no son medios de pago: no entra plata en ese momento. Se eligen al cobrar (botones «Crédito» y «📦 Contraentrega») y el saldo queda en Cartera hasta que llegue el abono.</p>
     {% for m in medios %}
-    <form method="post" class="form-row" style="grid-template-columns:1.1fr .9fr 1.3fr 50px auto auto;align-items:center;gap:6px;margin-bottom:6px">
+    <form method="post" class="form-row" style="grid-template-columns:1.1fr .9fr 1.3fr 50px 74px auto auto;align-items:center;gap:6px;margin-bottom:6px">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="seccion" value="medio"><input type="hidden" name="id" value="{{ m.id }}">
       <input class="input" name="nombre" value="{{ m.nombre }}">
       {% if m.es_efectivo %}<span class="badge">Efectivo</span>{% else %}<select class="input" name="tipo">{% for k, v in TIPOS_MEDIO.items() if k != 'efectivo' %}<option value="{{ k }}" {{ 'selected' if m.tipo == k }}>{{ v }}</option>{% endfor %}</select>{% endif %}
       <input class="input" name="detalle" value="{{ m.detalle or '' }}" placeholder="Nº cuenta / celular">
       <input class="input" name="orden" value="{{ m.orden }}" title="Orden">
+      {% if m.es_efectivo %}<span></span>{% else %}<input class="input" name="gmf" value="{{ (m.gmf or 0)|round(2)|string|replace('.0','') }}" title="4x1000: cuánto cobra el banco por cada mil que sale de esta cuenta (BOLD = 4). Se registra solo como comisión bancaria al pagar desde la caja mayor." placeholder="x1000">{% endif %}
       {% if m.es_efectivo %}<span></span>{% else %}<label class="check" title="Activo"><input type="checkbox" name="activo" value="1" {{ 'checked' if m.activo }}></label>{% endif %}
       <button class="btn sm sec">✓</button>
     </form>
@@ -54,6 +56,33 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
       <input class="input" name="detalle" placeholder="Nº cuenta / llave">
       <button class="btn sm">＋ Agregar</button>
     </form>
+  </div>
+
+  <div class="card" id="wompi">
+    <h2 style="margin-bottom:4px">Wompi (pagos en línea y QR en la caja)</h2>
+    {% set w = wompi_info %}
+    {% if w.activo %}
+      <p><span class="badge {{ 'warn' if w.prueba else 'ok' }}">{{ 'Modo PRUEBAS (sandbox): no se cobra dinero real' if w.prueba else 'Activo: cobros reales' }}</span></p>
+    {% else %}
+      <p class="muted">Wompi está apagado. Para prenderlo pon en Render → Environment las llaves que aparecen en el panel de Wompi → Desarrolladores.</p>
+    {% endif %}
+    <dl class="dl">
+      <dt>WOMPI_PUBLIC_KEY</dt><dd>{{ '✔ puesta' if w.publica else '✕ falta' }}</dd>
+      <dt>WOMPI_INTEGRITY_SECRET</dt><dd>{{ '✔ puesto' if w.integridad else '✕ falta' }}</dd>
+      <dt>WOMPI_EVENTS_SECRET</dt><dd>{{ '✔ puesto' if w.eventos else '✕ falta (sin esto los pagos solo se confirman cuando el cliente vuelve a la página)' }}</dd>
+      <dt>WOMPI_PRIVATE_KEY</dt><dd>{{ '✔ puesta' if w.privada else '— opcional: sirve para que la caja consulte el pago si el aviso de Wompi se demora' }}</dd>
+      <dt>URL de eventos</dt><dd><code>{{ w.url_eventos }}</code><br><small class="muted">Cópiala en Wompi → Desarrolladores → URL de eventos.</small></dd>
+    </dl>
+    {% if w.cobros %}
+    <h3 style="margin-top:12px">Últimos cobros</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Fecha</th><th>Referencia</th><th>Origen</th><th class="num">Valor</th><th>Estado</th></tr></thead>
+      <tbody>{% for c in w.cobros %}<tr><td>{{ c.creado|fh }}</td><td class="mono">{{ c.referencia }}{% if c.tx_id %}<br><small class="muted">{{ c.tx_id }}</small>{% endif %}</td>
+        <td>{% if c.tipo == 'pedido' and c.pedido %}<a href="{{ url_for('pedido_detalle', pid=c.pedido_id) }}">Pedido {{ c.pedido.folio }}</a>{% else %}Caja{% if c.usuario %} · {{ c.usuario.nombre }}{% endif %}{% endif %}{% if c.venta_id %} · <a href="{{ url_for('venta_detalle', vid=c.venta_id) }}">venta</a>{% endif %}</td>
+        <td class="num">{{ c.monto|pesos }}</td>
+        <td><span class="badge {{ 'ok' if c.estado == 'APPROVED' else 'red' if c.estado in ('DECLINED','ERROR','VOIDED') }}">{{ ESTADOS_WOMPI.get(c.estado, c.estado) }}</span>{% if c.metodo %} <small class="muted">{{ METODOS_WOMPI.get(c.metodo, c.metodo) }}</small>{% endif %}{% if c.mensaje %}<br><small class="neg">{{ c.mensaje }}</small>{% endif %}{% if c.aprobado and not c.venta_id %}<br><small class="neg">Aprobado sin venta</small>{% endif %}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    {% endif %}
   </div>
 
   <form class="card" method="post" id="ventas">
@@ -72,7 +101,30 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
     <button class="btn">Guardar</button>
   </form>
 
-  <form class="card" method="post" id="tienda">
+
+  <form class="card" method="post" id="guia">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="seccion" value="guia">
+    <h2 style="margin-bottom:4px">Guía de envío contraentrega</h2>
+    <p class="muted" style="margin-top:0">Datos que salen en la guía de cada venta contraentrega (tirilla o media hoja).</p>
+    <div class="form-row c4">
+      <div class="field"><label>Transportadora</label><input class="input" name="guia_transportadora" value="{{ cfg.guia_transportadora or '' }}"></div>
+      <div class="field"><label>Servicio</label><input class="input" name="guia_servicio" value="{{ cfg.guia_servicio or '' }}" placeholder="PAGO EN CASA"></div>
+      <div class="field"><label>Código de cliente</label><input class="input" name="guia_codigo" value="{{ cfg.guia_codigo or '' }}"></div>
+    </div>
+    <div class="form-row c4">
+      <div class="field"><label>Prefijo de la guía</label><input class="input" name="guia_prefijo" value="{{ cfg.guia_prefijo or '' }}"></div>
+      <div class="field"><label>Siguiente número</label><input class="input" name="sig_guia" value="{{ cfg.sig_guia or 1 }}" inputmode="numeric"></div>
+    </div>
+    <h3 style="margin:10px 0 6px">Remitente</h3>
+    <div class="form-row"><div class="field"><label>Nombre</label><input class="input" name="guia_rem_nombre" value="{{ cfg.guia_rem_nombre or '' }}"></div>
+      <div class="field"><label>CC / NIT</label><input class="input" name="guia_rem_doc" value="{{ cfg.guia_rem_doc or '' }}"></div></div>
+    <div class="form-row"><div class="field"><label>Teléfono</label><input class="input" name="guia_rem_tel" value="{{ cfg.guia_rem_tel or '' }}"></div>
+      <div class="field"><label>Ciudad</label><input class="input" name="guia_rem_ciudad" value="{{ cfg.guia_rem_ciudad or '' }}"></div></div>
+    <div class="field"><label>Dirección</label><input class="input" name="guia_rem_dir" value="{{ cfg.guia_rem_dir or '' }}"></div>
+    <button class="btn">Guardar</button>
+  </form>
+
+  <form class="card" method="post" id="tienda" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="seccion" value="tienda">
     <h2 style="margin-bottom:12px">Tienda online</h2>
     <label class="check"><input type="checkbox" name="tienda_activa" value="1" {{ 'checked' if cfg.tienda_activa }}> Tienda abierta al público</label>
@@ -80,6 +132,23 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
     <div class="field" style="margin-top:10px"><label>Mensaje de bienvenida</label><input class="input" name="tienda_mensaje" value="{{ cfg.tienda_mensaje or '' }}"></div>
     <div class="field"><label>Información de envíos</label><textarea class="input" name="tienda_envio" rows="2">{{ cfg.tienda_envio or '' }}</textarea></div>
     <div class="field"><label>Horas que se aparta el stock de un pedido</label><input class="input" name="reserva_horas" value="{{ cfg.reserva_horas }}" style="max-width:120px"></div>
+    <div class="field"><label>Sello de medios de pago (logos de las tarjetas)</label>
+      {% if cfg.sello_pagos %}<img src="{{ url_for('sello_pagos', v=cfg.sello_pagos_v) }}" alt="" style="max-width:340px;width:100%;display:block;margin:4px 0 6px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px">
+        <label class="check"><input type="checkbox" name="quitar_sello" value="1"> Quitar el sello</label>{% endif %}
+      <input class="input" type="file" name="sello_pagos" accept="image/png,image/jpeg,image/webp,image/svg+xml">
+      <div class="hint">Sube la imagen oficial que da Wompi a sus comercios (Manual de uso digital → «Logotipo + franquicias»: Visa, Mastercard, American Express, PSE, Nequi, Botón Bancolombia). Sale en el pie de la tienda, en cada producto, en el carrito y al pagar el pedido. Mientras no la subas, la tienda muestra los medios en texto. Solo se ve si Wompi está activo.</div></div>
+    <h3 style="margin:14px 0 6px">Horario del local</h3>
+    <div class="form-row c3">
+      <div class="field"><label>Lunes a viernes</label><input class="input" name="horario_lv" value="{{ cfg.horario_lv or '' }}" placeholder="08:00-18:00"></div>
+      <div class="field"><label>Sábados</label><input class="input" name="horario_sab" value="{{ cfg.horario_sab or '' }}" placeholder="08:00-17:00"></div>
+      <div class="field"><label>Domingos</label><input class="input" name="horario_dom" value="{{ cfg.horario_dom or '' }}" placeholder="08:00-12:00"></div>
+    </div>
+    <p class="hint">Formato 24 horas, por ejemplo «08:00-18:00». Déjalo vacío si ese día no abren. La tienda muestra «Abierto ahora» o «Cerrado» según la hora de Colombia.</p>
+    <h3 style="margin:14px 0 6px">Redes sociales</h3>
+    <div class="form-row">
+      <div class="field"><label>Página de Facebook</label><input class="input" name="facebook_url" value="{{ cfg.facebook_url or '' }}" placeholder="https://facebook.com/…"></div>
+      <div class="field"><label>Instagram</label><input class="input" name="instagram_url" value="{{ cfg.instagram_url or '' }}" placeholder="https://instagram.com/…"></div>
+    </div>
     <p class="hint">Dirección pública de la tienda: <a href="{{ url_for('tienda', _external=True) }}" target="_blank">{{ url_for('tienda', _external=True) }}</a></p>
     <button class="btn">Guardar</button>
   </form>
@@ -127,9 +196,15 @@ document.getElementById('gps').addEventListener('click', e => { const b = e.targ
     <h2 style="margin-bottom:4px">Facturación electrónica DIAN</h2>
     <p class="hint" style="margin-top:0">Con el <b>facturador gratuito de la DIAN</b>: la factura se hace allá y aquí se lleva el control (qué ventas faltan, número y CUFE de cada una). Actívalo cuando te habilites como facturador.</p>
     <label class="check"><input type="checkbox" name="fe_activa" value="1" {{ 'checked' if cfg.fe_activa }}> Facturar electrónicamente las ventas</label>
+    <div class="field" style="margin-top:8px"><label>¿Qué ventas se facturan?</label>
+      <select class="input" name="fe_modo">
+        <option value="pedido" {{ 'selected' if (cfg.fe_modo or 'pedido') == 'pedido' }}>Solo cuando el cliente la pida (se marca en el POS o en la venta)</option>
+        <option value="todas" {{ 'selected' if cfg.fe_modo == 'todas' }}>Todas las ventas desde la fecha de abajo</option>
+      </select>
+      <div class="hint">Con «solo cuando el cliente la pida», en <b>Pendientes</b> salen únicamente las ventas marcadas «🧾 pide factura».</div></div>
     <div class="form-row" style="margin-top:8px">
-      <div class="field"><label>Facturar ventas desde</label><input class="input" type="date" name="fe_desde" value="{{ cfg.fe_desde.isoformat() if cfg.fe_desde else '' }}"><div class="hint">Las ventas anteriores no salen como pendientes.</div></div>
-      <div class="field"><label>Dirección del facturador</label><input class="input" name="fe_url" value="{{ cfg.fe_url or '' }}" placeholder="https://catalogo-vpfe.dian.gov.co/User/Login"></div>
+      <div class="field"><label>Facturar ventas desde</label><input class="input" type="date" name="fe_desde" value="{{ cfg.fe_desde.isoformat() if cfg.fe_desde else '' }}"><div class="hint">Solo para «todas las ventas»: las anteriores no salen como pendientes.</div></div>
+      <div class="field"><label>Dirección del facturador</label><input class="input" name="fe_url" value="{{ cfg.fe_url or '' }}" placeholder="https://facturaciongratuita.dian.gov.co"></div>
     </div>
     <h3 style="margin:10px 0 4px">Tope para estar obligado</h3>
     <div class="form-row">

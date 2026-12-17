@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block title %}{{ p.nombre }}{% endblock %}
 {% block content %}
+{% if p.id and not (p.precio_detal or 0) > 0 %}<div class="flash warn" style="margin-bottom:14px">⚠ <b>Repuesto con costo y precio en cero.</b> Antes de venderlo debes ponerle el precio de compra y el de venta{% if current_user.puede('bodega') %} (<a href="{{ url_for('producto_form', pid=p.id) }}">editar</a>){% endif %}. Si lo vendes desde el POS, la app te pide el costo de compra y el precio de venta.</div>{% endif %}
 <div class="page-head">
   <div style="display:flex;gap:14px;align-items:center">
-    <img class="thumb" style="width:72px;height:72px" src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v) if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" alt="">
+    <img class="thumb" style="width:72px;height:72px" src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v, s='t') if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" alt="">
     <div><h1>{{ p.nombre }}</h1><p>{% if p.codigo_interno %}<b class="mono">Cód. {{ p.codigo_interno }}</b> · {% endif %}<span class="mono">{{ p.codigo }}</span>{% if p.codigo_barras %} · <span class="mono">{{ p.codigo_barras }}</span>{% endif %} · {{ p.categoria.nombre if p.categoria else 'Sin categoría' }}{% if p.marca %} · {{ p.marca }}{% endif %}
       {% if not p.activo %}<span class="badge err">Inactivo</span>{% endif %}{% if p.en_tienda %} <span class="badge blue">En tienda</span>{% endif %}{% if p.virtual %} <span class="badge virtual">Bodega virtual</span>{% endif %}</p></div>
   </div>
@@ -45,12 +46,28 @@
       <dt>Ubicación</dt><dd>{{ p.ubicacion or '—' }}</dd>
       <dt>Referencia</dt><dd>{{ p.referencia or '—' }}</dd>
       <dt>Compatible con</dt><dd>{{ p.compatibilidad or '—' }}</dd>
-      <dt>Equivalencias</dt><dd>{% for nv, mo, cv in p.variantes() %}<span class="mono">{{ cv }}</span> · {{ mo }}{% if not loop.last %}<br>{% endif %}{% else %}—{% endfor %}</dd>
+      <dt>Equivalencias</dt><dd>{% for nv, mo, cv in p.variantes() %}<span class="mono">{{ cv }}</span> · {{ mo }}{% if p.en_tienda and p.activo %} <a href="{{ url_for('tienda_producto', pid=p.id, v=nv) }}" target="_blank" title="Ver esta variante en la tienda">↗</a>{% endif %}{% if not loop.last %}<br>{% endif %}{% else %}—{% endfor %}</dd>
       <dt>Unidad</dt><dd>{{ p.unidad }}</dd>
       {% if cfg.cobra_iva %}<dt>IVA</dt><dd>{{ p.iva_pct|cant }} %</dd>{% endif %}
     </dl>
     {% if p.descripcion %}<p class="muted">{{ p.descripcion }}</p>{% endif %}
     {% if p.en_tienda and p.activo %}<a href="{{ url_for('tienda_producto', pid=p.id) }}" target="_blank">Ver en la tienda ↗</a>{% endif %}
+    {% if current_user.puede('bodega') and (p.stock or 0) > 0 %}
+    <a class="btn sec sm" style="margin-top:12px" href="{{ url_for('producto_dividir', pid=p.id) }}">✂ Dividir en otros repuestos</a>{% endif %}
+    {% if current_user.puede('admin') %}
+    <form method="post" action="{{ url_for('producto_eliminar', pid=p.id) }}" style="margin-top:12px"
+          data-confirm="¿Eliminar «{{ p.nombre }}»? Si nunca tuvo movimientos se borra; si ya tiene compras o ventas queda inactivo.">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger sm">🗑 Eliminar repuesto</button></form>{% endif %}
   </div>
+  {% if g.hist_ref %}
+  <div class="card">
+    <h2 style="margin-bottom:10px">Historial de referencia</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Fecha</th><th>Usuario</th><th>Casilla</th><th>Antes</th><th>Después</th></tr></thead>
+      <tbody>{% for c in g.hist_ref %}<tr><td>{{ c.fecha|fh }}</td><td>{{ c.usuario.nombre if c.usuario else 'Sistema' }}</td><td>{{ g.campos_ref.get(c.campo, c.campo) }}</td>
+        <td class="muted">{{ c.antes or '(vacío)' }}</td><td><b>{{ c.despues or '(vacío)' }}</b></td></tr>{% endfor %}</tbody>
+    </table></div>
+  </div>
+  {% endif %}
 </div>
 {% endblock %}

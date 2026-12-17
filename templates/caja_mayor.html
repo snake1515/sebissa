@@ -1,0 +1,203 @@
+{% extends "base.html" %}
+{% block title %}Caja mayor · {{ cfg.nombre }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Caja mayor</h1><p>Donde se guarda lo que sobra de la caja diaria: efectivo por encima de la base, Nequi, transferencias…</p></div>
+  <div class="actions"><a class="btn dark" href="{{ url_for('caja_mayor_reporte') }}">▤ Reporte de saldos y movimientos</a>
+    <a class="btn sec" href="{{ url_for('caja') }}#traslado">⇪ Pasar desde la caja diaria</a></div>
+</div>
+
+<div class="kpis">
+  <div class="kpi hl"><div class="lbl">Total en caja mayor</div><div class="val">{{ total|pesos }}</div><div class="sub">efectivo {{ total_efectivo|pesos }} · bancos {{ total_bancos|pesos }}</div></div>
+  <div class="kpi"><div class="lbl">💵 Efectivo</div><div class="val">{{ total_efectivo|pesos }}</div></div>
+  <div class="kpi"><div class="lbl">🏦 Bancos y medios electrónicos</div><div class="val">{{ total_bancos|pesos }}</div>
+    <div class="sub">{% for x in filas if not x.medio.es_efectivo and x.saldo %}{{ x.medio.nombre }} {{ x.saldo|pesos }}{{ ' · ' if not loop.last }}{% else %}Nequi, BOLD, Daviplata…{% endfor %}</div></div>
+</div>
+
+<details class="card" id="conteo-mayor" {{ 'open' if conteo }}>
+  <summary style="cursor:pointer"><b>🧮 Conteo del efectivo de la caja mayor</b> <small class="muted">— cuenta billetes y monedas y compáralo con lo que dice la app</small></summary>
+  <div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-top:10px">
+    <table class="lines">
+      {% for d in denominaciones %}
+      <tr><td style="width:45%">{{ d|pesos }}</td><td><input class="input den-m" data-v="{{ d }}" inputmode="numeric" placeholder="0" style="text-align:right" value="{{ conteo.cantidades.get(d|string, '') if conteo else '' }}"></td><td class="num" style="width:110px" id="sm_{{ d }}"></td></tr>
+      {% endfor %}
+    </table>
+    <div>
+      <div class="sum-row big"><span>Contado</span><span id="cm-contado">$ 0</span></div>
+      <div class="sum-row"><span>Debe haber (efectivo en la app)</span><b>{{ total_efectivo|pesos }}</b></div>
+      <div class="sum-row"><span>Diferencia</span><b id="cm-dif">$ 0</b></div>
+      <div class="field" style="margin-top:8px"><textarea class="input" id="cm-nota" rows="3" placeholder="Observaciones (ej. sobres, quién contó, en qué quedó la diferencia)">{{ conteo.nota if conteo else '' }}</textarea></div>
+      <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <button type="button" class="btn" id="cm-guardar">💾 Guardar conteo</button>
+        <button type="button" class="btn ghost sm" id="cm-borrar" {{ '' if conteo else 'hidden' }}>Borrar conteo</button>
+      </div>
+      <small class="muted" id="cm-estado" style="display:block;margin-top:6px">{% if conteo %}✔ Último conteo guardado por {{ conteo.por }} · {{ conteo.hora }}{% if conteo.esperado is defined %} (la app decía {{ conteo.esperado|pesos }}){% endif %}{% else %}El conteo no mueve plata: solo queda guardado para revisar. Si hay diferencia, corrígela con un «Documento de ajuste».{% endif %}</small>
+    </div>
+  </div>
+</details>
+
+{% if por_pasar %}
+<div class="card" style="border-left:5px solid #ffc400">
+  <b>Todavía en la caja del día ({{ por_pasar|sum(attribute='sugerido')|pesos }})</b> — pasa sola a la caja mayor al cerrar la caja:
+  {% for x in por_pasar %}{{ x.medio.nombre }} {{ x.sugerido|pesos }}{{ ' · ' if not loop.last }}{% endfor %}
+</div>
+{% endif %}
+<div class="grid g-main">
+  <div>
+    <div class="card">
+      <h2 style="margin-bottom:8px">Movimientos</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Fecha</th><th>Concepto</th><th>Medio</th><th class="num">Valor</th><th></th></tr></thead>
+        <tbody>{% for m in movs %}
+          <tr class="{{ 'anulado' if m.anulado }}" {% if m.anulado %}style="opacity:.5;text-decoration:line-through"{% endif %}>
+            <td>{{ m.fecha|fh }}</td>
+            <td>{% if m.origen == 'traslado' and m.categoria == 'directo' %}<span class="badge blue">Bancos directo</span>{% elif m.origen == 'traslado' %}<span class="badge blue">Desde caja diaria</span>{% elif m.origen == 'devolucion' %}<span class="badge warn">A caja diaria</span>{% elif m.origen == 'dev_venta' %}<a class="badge warn" href="{{ url_for('venta_detalle', vid=m.ref_id) }}">Devolución a cliente</a>{% elif m.categoria %}<span class="badge {{ 'blue' if m.origen == 'pago_compra' else ('warn' if m.origen == 'gasto' else ('err' if m.origen == 'ajuste' else '')) }}">{{ m.categoria }}</span>{% endif %}
+              {{ m.concepto }}<br><small class="muted">{% if m.numero %}<b>{{ m.folio }}</b> · {% endif %}{{ m.usuario.nombre if m.usuario else '' }}{% if m.beneficiario %} · recibió {{ m.beneficiario }}{% endif %}{% if m.anulado %} · anulado{% endif %}</small></td>
+            <td>{{ m.medio.nombre }}</td>
+            <td class="num {{ 'pos' if m.tipo == 'entrada' else 'neg' }}">{{ '+' if m.tipo == 'entrada' else '−' }}{{ m.valor|pesos }}</td>
+            <td style="white-space:nowrap">{% if m.numero %}<a class="btn ghost sm" href="{{ url_for('caja_mayor_recibo', mid=m.id) }}" target="_blank" title="Reimprimir comprobante">🖨 {{ m.folio }}</a>{% endif %}{% if m.origen == 'ajuste' %}{% set aj_id = m.concepto %}<a class="btn ghost sm" href="{{ url_for('caja_ajustes', caja='mayor') }}">Ver ajuste</a>{% elif not m.anulado and current_user.corrige and m.origen != 'dev_venta' %}<form method="post" action="{{ url_for('caja_mayor_anular', mid=m.id) }}" onsubmit="return confirm('¿Anular este movimiento de {{ m.valor|pesos }}?{% if m.mov_caja_id %} También se revierte en la caja diaria.{% endif %}')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn ghost sm" title="Anular">↺ Anular</button></form>{% endif %}</td>
+          </tr>
+        {% else %}<tr><td colspan="5" class="empty">Todavía no hay movimientos. Pasa plata desde la caja diaria con «Pasar a caja mayor».</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </div>
+  </div>
+  <div>
+    {% if current_user.corrige %}
+    <form class="card" method="post" action="{{ url_for('caja_mayor_pago') }}" id="f-pago" data-confirm="¿Registrar este pago desde la caja mayor?">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:6px">Pagar desde la caja mayor</h2>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <label class="check"><input type="radio" name="clase" value="proveedor" checked> A un proveedor</label>
+        <label class="check"><input type="radio" name="clase" value="gasto"> Un gasto</label>
+      </div>
+      <div id="p-prov">
+        <div class="field" style="margin-top:8px"><label>Compra a crédito</label>
+          <select class="input" name="compra_id" id="p-compra"><option value="">— Elige la compra —</option>
+            {% for c in compras_pend %}<option value="{{ c.id }}" data-saldo="{{ c.saldo|round|int }}">{{ c.proveedor.nombre if c.proveedor else 'Sin proveedor' }} · C-{{ '%05d'|format(c.numero) }}{% if c.factura %} · fact. {{ c.factura }}{% endif %} · debe {{ c.saldo|pesos }}{% if c.vence and c.vence < hoy %} · VENCIDA{% endif %}</option>{% endfor %}
+          </select>{% if not compras_pend %}<div class="hint">No hay compras a crédito pendientes.</div>{% endif %}</div>
+      </div>
+      <div id="p-gasto" style="display:none">
+        <div class="field" style="margin-top:8px"><label>Categoría</label><select class="input" name="categoria">{% for x in cats_gasto %}<option>{{ x }}</option>{% endfor %}</select></div>
+      </div>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <div class="field"><label>Valor</label><input class="input" name="valor" id="p-valor" inputmode="numeric" required></div>
+        <div class="field"><label>Pagado con</label><select class="input" name="medio_id">{% for x in filas %}<option value="{{ x.medio.id }}">{{ x.medio.nombre }} ({{ x.saldo|pesos }})</option>{% endfor %}</select></div>
+      </div>
+      <div class="field"><input class="input" name="descripcion" id="p-desc" placeholder="Nota (opcional): referencia de la transferencia…"></div>
+      <div class="field"><input class="input" name="beneficiario" placeholder="Quién recibe la plata (opcional; si no, el proveedor)"></div>
+      <button class="btn" style="width:100%">Registrar pago</button>
+      <p class="hint">El pago a proveedor baja la cuenta por pagar de esa compra; el gasto queda en Gastos y en los reportes. No toca la caja diaria.</p>
+    </form>
+
+    <form class="card" method="post" action="{{ url_for('caja_mayor_mov') }}" id="f-cm">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:10px">Otra entrada o salida</h2>
+      <div class="form-row" style="grid-template-columns:1fr 1fr 1fr">
+        <label class="check"><input type="radio" name="tipo" value="salida" checked> Salida</label>
+        <label class="check"><input type="radio" name="tipo" value="entrada"> Entrada</label>
+        <label class="check"><input type="radio" name="tipo" value="a_caja"> A caja diaria</label>
+      </div>
+      <div class="field"><label>Medio</label><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+      <div class="field"><label>Valor</label><input class="input" name="valor" inputmode="numeric" required></div>
+      <div class="field" id="cm-cat"><label>Tipo de salida</label><select class="input" name="categoria">{% for c in categorias %}<option>{{ c }}</option>{% endfor %}</select></div>
+      <div class="field" id="cm-benef"><label>Quién recibe (opcional)</label><input class="input" name="beneficiario" placeholder="Ej. nombre de quien recibe, Bancolombia…"></div>
+      <div class="field"><label>Concepto</label><input class="input" name="concepto" placeholder="Ej. consignación Bancolombia, pago factura Tiger, retiro Carlos…"></div>
+      <label class="check" id="cm-singmf"><input type="checkbox" name="sin_gmf" value="1"> Sin 4x1000 (no es una transferencia real del banco)</label>
+      <p class="hint" id="cm-hint">Sale de la caja mayor (consignación, retiro de un socio, préstamo…). Para pagar a un proveedor o un gasto usa «Pagar desde la caja mayor». <b>Si es para corregir un error, usa el «Documento de ajuste» de abajo: no cobra 4x1000.</b></p>
+      <button class="btn" style="width:100%">Registrar</button>
+    </form>
+
+    <form class="card" method="post" action="{{ url_for('caja_ajuste') }}" style="border-left:4px solid var(--red)" data-confirm="¿Registrar este ajuste de la caja mayor?">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="caja" value="mayor">
+      <h2 style="margin-bottom:4px">Documento de ajuste</h2>
+      <p class="hint" style="margin-top:0">Corrige la caja mayor con una entrada o una salida (sobrante, faltante, error de digitación…). Queda un documento AJC con número para imprimir y firmar. No es un traslado.</p>
+      <div class="form-row" style="grid-template-columns:1fr 1fr">
+        <label class="check"><input type="radio" name="tipo" value="egreso" checked> Salida (egreso)</label>
+        <label class="check"><input type="radio" name="tipo" value="ingreso"> Entrada (ingreso)</label>
+      </div>
+      <div class="form-row" style="grid-template-columns:1fr 1fr;margin-top:8px">
+        <div class="field"><label>Motivo</label><select class="input" name="motivo">{% for x in motivos_ajuste %}<option>{{ x }}</option>{% endfor %}</select></div>
+        <div class="field"><label>Medio</label><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+      </div>
+      <div class="field"><label>Valor</label><input class="input" name="valor" inputmode="numeric" required></div>
+      <div class="field"><label>Detalle</label><input class="input" name="detalle" required minlength="5" placeholder="Ej. sobrante del cuadre del lunes, pago digitado dos veces…"></div>
+      <div style="display:flex;gap:8px;align-items:center"><button class="btn dark">Registrar ajuste</button><a href="{{ url_for('caja_ajustes', caja='mayor') }}" class="muted" style="font-size:.86rem">Ver ajustes</a></div>
+    </form>
+
+    <form class="card" method="post" action="{{ url_for('caja_mayor_base') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <h2 style="margin-bottom:6px">Base de la caja diaria</h2>
+      <p class="hint" style="margin-top:0">Efectivo que se deja en la caja diaria.</p>
+      <div style="display:flex;gap:8px"><input class="input" name="base" data-pesos inputmode="numeric" value="{{ '{:,.0f}'.format(cfg.caja_base_meta or 0).replace(',', '.') }}"><button class="btn sec">Guardar</button></div>
+      <label class="check" style="margin-top:10px"><input type="checkbox" name="auto" {{ 'checked' if cfg.caja_mayor_auto is not false }}> Traslado automático al cerrar la caja</label>
+      <p class="hint">Al cerrar, el efectivo contado que pase de la base y todo lo de Nequi, transferencias y tarjeta pasa solo a la caja mayor.</p>
+      <label class="check" style="margin-top:6px"><input type="checkbox" name="directo" {{ 'checked' if cfg.bancos_directo is not false }}> Bancos directo a la caja mayor</label>
+      <p class="hint">Las ventas y abonos que se pagan por BOLD, Nequi, Daviplata, transferencia o tarjeta pasan a la caja mayor en el mismo momento, sin esperar el cierre.</p>
+      <label class="check" style="margin-top:6px"><input type="checkbox" name="sin_conexion" {{ 'checked' if cfg.pos_sin_conexion }}> POS sin conexión (prueba)</label>
+      <p class="hint">Si se cae el internet al cobrar, la venta queda guardada en ese computador y se envía sola cuando vuelve la conexión. No se puede cerrar la caja mientras haya ventas sin enviar.</p>
+    </form>
+    {% else %}
+    <div class="card">
+      <h2 style="margin-bottom:6px">Base de la caja diaria</h2>
+      <p style="font-size:1.4rem;font-weight:700;margin:4px 0">{{ cfg.caja_base_meta|pesos }}</p>
+      <p class="hint">En la caja diaria se deja esta base en efectivo; {% if cfg.caja_mayor_auto is not false %}al cerrar la caja, lo demás pasa solo a la caja mayor.{% else %}lo demás se pasa a la caja mayor desde <a href="{{ url_for('caja') }}#traslado">Caja y cuadre</a>.{% endif %} Las salidas de la caja mayor las registra el administrador.</p>
+    </div>
+    {% endif %}
+  </div>
+</div>
+<script>
+(function () {
+  const fp = document.getElementById('f-pago'); if (!fp) return;
+  const pinta = () => { const prov = fp.querySelector('[name=clase]:checked').value === 'proveedor';
+    document.getElementById('p-prov').style.display = prov ? '' : 'none'; document.getElementById('p-gasto').style.display = prov ? 'none' : '';
+    document.getElementById('p-desc').placeholder = prov ? 'Nota (opcional): referencia de la transferencia…' : 'Describe el gasto: arriendo de diciembre, recibo de luz…'; };
+  fp.addEventListener('change', pinta); pinta();
+  document.getElementById('p-compra').addEventListener('change', e => { const o = e.target.selectedOptions[0];
+    if (o && o.dataset.saldo) { const v = document.getElementById('p-valor'); v.value = Number(o.dataset.saldo).toLocaleString('es-CO'); } });
+})();
+(function () {
+  const f = document.getElementById('f-cm'); if (!f) return;
+  const pinta = () => {
+    const t = f.querySelector('[name=tipo]:checked').value;
+    document.getElementById('cm-cat').style.display = t === 'salida' ? '' : 'none';
+    document.getElementById('cm-benef').style.display = t === 'salida' ? '' : 'none';
+    document.getElementById('cm-hint').textContent = t === 'salida' ? 'Sale de la caja mayor (consignación, retiro de un socio, préstamo…). Para pagar a un proveedor o un gasto usa «Pagar desde la caja mayor».'
+      : t === 'entrada' ? 'Entra a la caja mayor sin pasar por la caja diaria (ej. saldo inicial, aporte de un socio).'
+      : 'Sale de la caja mayor y entra a la caja diaria abierta (ej. completar la base o el cambio).';
+  };
+  f.addEventListener('change', pinta); pinta();
+})();
+(function () {
+  const esperado = {{ total_efectivo|round|int }}, den = [...document.querySelectorAll('.den-m')];
+  const est = document.getElementById('cm-estado'), bB = document.getElementById('cm-borrar');
+  let cambios = false;
+  function contar() {
+    let tot = 0;
+    den.forEach(i => { const s = Math.max(Math.round(num(i.value)), 0) * Number(i.dataset.v); tot += s; document.getElementById('sm_' + i.dataset.v).textContent = s ? COP(s) : ''; });
+    document.getElementById('cm-contado').textContent = COP(tot);
+    const d = tot - esperado, el = document.getElementById('cm-dif');
+    el.textContent = (d > 0 ? '+' : '') + COP(d); el.className = d < 0 ? 'neg' : (d > 0 ? 'pos' : '');
+  }
+  function sinGuardar() { cambios = true; est.style.color = '#b7791f'; est.textContent = '● Hay cantidades sin guardar'; }
+  den.forEach(i => i.addEventListener('input', () => { contar(); sinGuardar(); }));
+  document.getElementById('cm-nota').addEventListener('input', sinGuardar);
+  async function guardar(borrar) {
+    const cant = {}; if (!borrar) den.forEach(i => { const v = Math.round(num(i.value)); if (v > 0) cant[i.dataset.v] = v; });
+    est.style.color = ''; est.textContent = 'Guardando…';
+    try {
+      const r = await fetch('{{ url_for("caja_mayor_conteo") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+        body: JSON.stringify({cantidades: cant, nota: borrar ? '' : document.getElementById('cm-nota').value})});
+      const j = await r.json(); if (!r.ok || !j.ok) throw new Error(j.error || 'No se pudo guardar');
+      cambios = false;
+      if (j.borrado) { est.textContent = 'Conteo borrado.'; bB.hidden = true; }
+      else { est.style.color = '#178a4c'; est.textContent = '✔ Conteo guardado (' + COP(j.total) + ') por ' + j.por + ' · ' + j.hora; bB.hidden = false; }
+    } catch (e) { est.style.color = '#c0392b'; est.textContent = '⚠ ' + e.message; }
+  }
+  document.getElementById('cm-guardar').onclick = () => guardar(false);
+  bB.onclick = () => { if (!confirm('¿Borrar las cantidades contadas de la caja mayor?')) return;
+    den.forEach(i => i.value = ''); document.getElementById('cm-nota').value = ''; contar(); guardar(true); };
+  window.addEventListener('beforeunload', e => { if (cambios) { e.preventDefault(); e.returnValue = ''; } });
+  contar();
+})();
+</script>
+{% endblock %}

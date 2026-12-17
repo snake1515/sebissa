@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Cotizaciones del proveedor{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Cotizaciones del proveedor</h1>
+    <p>Sube el PDF del proveedor, revisa que cada línea tenga su repuesto y aprueba.</p></div>
+  <div class="actions"><a class="btn sec" href="{{ url_for('compras') }}">← Compras</a></div>
+</div>
+
+{% if not q %}
+{% if pendientes %}
+<div class="card" style="border-left:4px solid #e0a800">
+  <h3 style="margin-top:0">⏳ Pendientes por aprobar ({{ pendientes|length }})</h3>
+  {% for c in pendientes %}{% set h, t = c.avance %}
+  <a class="cot-item" href="{{ url_for('cotprov_ver', qid=c.id) }}">
+    <div><b>{{ c.proveedor.nombre }}</b> · Cotización {{ c.numero or '—' }}<br>
+      <small class="muted">Subida {{ c.creado.strftime('%d/%m %I:%M %p') }}{{ ' por ' ~ c.creado_por.nombre if c.creado_por }} · {{ h }} de {{ t }} emparejadas</small></div>
+    <div class="num"><b>{{ c.total|pesos }}</b><br><span class="btn sm">Seguir →</span></div>
+  </a>{% endfor %}
+</div>
+{% endif %}
+<form class="card" method="post" enctype="multipart/form-data" style="max-width:640px">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <h3 style="margin-top:0">Subir cotización nueva</h3>
+  <div class="field"><label>Proveedor</label>
+    <select class="input" name="proveedor_id" required><option value="">— Elige —</option>{% for p in proveedores %}<option value="{{ p.id }}" {{ 'selected' if p.id == prov_sel }}>{{ p.nombre }}</option>{% endfor %}</select></div>
+  <div class="field"><label>PDF de la cotización o factura</label><input class="input" type="file" name="archivo" accept="application/pdf" required>
+    <div class="hint">Queda guardada como pendiente: puedes salir y seguir emparejando después. Una foto o un escaneo no se puede leer.</div></div>
+  <button class="btn lg">Subir</button>
+</form>
+{% if recientes %}
+<div class="card"><h3 style="margin-top:0">Últimas aprobadas / descartadas</h3>
+  {% for c in recientes %}<div class="cot-item" style="cursor:default">
+    <div>{{ c.proveedor.nombre }} · Cotización {{ c.numero or '—' }}<br><small class="muted">{{ c.creado.strftime('%d/%m/%Y') }}</small></div>
+    <div class="num">{% if c.estado == 'aprobada' and c.compra %}<a href="{{ url_for('compra_detalle', cid=c.compra_id) }}">✔ C-{{ '%05d' % c.compra.numero }}</a>{% else %}<span class="muted">Descartada</span>{% endif %}</div>
+  </div>{% endfor %}
+</div>
+{% endif %}
+{% else %}
+<form method="post" action="{{ url_for('cotprov_aprobar', qid=q.id) }}" id="f-cruce">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="proveedor_id" value="{{ prov.id }}"><input type="hidden" name="n" value="{{ filas|length }}">
+
+  <div class="card cab">
+    <div><b>{{ prov.nombre }}</b><br><small class="muted">Cotización {{ datos.numero or '—' }} · {{ datos.fecha or '' }} · {{ filas|length }} líneas</small><br>
+      <a href="{{ url_for('cotprov_pdf', qid=q.id) }}" target="_blank">📄 Ver PDF</a>
+      {% if q.estado == 'pendiente' %}<small class="muted"> · ⏳ Pendiente por aprobar · lo que emparejes se guarda solo</small>{% endif %}</div>
+    <div class="num"><small class="muted">Total</small><br><b class="tot">{{ datos.total|pesos }}</b></div>
+  </div>
+
+  <div class="progreso card"><span id="p-txt"></span><div class="barra"><i id="p-bar"></i></div>
+    <label class="check" style="margin-top:8px"><input type="checkbox" id="solo-faltan"> Mostrar solo las que faltan</label>
+    {% if q.estado == 'pendiente' %}{% set h, tt = q.avance %}{% if h < tt %}
+    <button type="submit" form="f-faltantes" class="btn sm" style="margin-top:8px">⚡ Crear como nuevos los {{ tt - h }} que faltan</button>
+    {% endif %}{% endif %}</div>
+
+  <div class="lineas">{% for fl in filas %}{% set l = fl.l %}
+    <div class="ln card" data-i="{{ fl.i }}">
+      <input type="hidden" name="texto_{{ fl.i }}" value="{{ l.nombre }}"><input type="hidden" name="codigo_{{ fl.i }}" value="{{ l.codigo }}">
+      <input type="hidden" name="costo_{{ fl.i }}" value="{{ fl.costo }}">
+      <div class="ln-top">
+        <div><span class="muted">{{ fl.i + 1 }}.</span> <b class="nom">{{ l.nombre }}</b> <button type="button" class="b-copiar" title="Copiar nombre">📋</button></div>
+        <div class="num nowrap">{{ l.cantidad|cant }} × {{ fl.costo|pesos }}</div>
+      </div>
+      <div class="ln-prod">
+        <span class="ico"></span>
+        <select class="input prod" name="producto_{{ fl.i }}">
+          <option value="">— Elegir repuesto —</option>
+          {% if fl.elegido %}<option value="{{ fl.elegido.id }}" selected>{{ fl.elegido.codigo_interno or fl.elegido.codigo }} · {{ fl.elegido.nombre }}</option>{% endif %}
+          {% for p, sc in fl.sug %}<option value="{{ p.id }}">{{ p.codigo_interno or p.codigo }} · {{ p.nombre }}</option>{% endfor %}
+        </select>
+        <button type="button" class="btn ghost sm b-buscar" title="Buscar otro">🔍</button>
+        <button type="button" class="btn ghost sm b-crear" title="Crear repuesto nuevo">＋ Nuevo</button>
+      </div>
+      <div class="buscar" hidden><input class="input q" placeholder="Código o nombre…"><div class="res"></div></div>
+    </div>{% endfor %}
+  </div>
+
+  {% if q.estado == 'pendiente' %}
+  <div class="card pago">
+    <h3 style="margin-top:0">¿Cómo se paga?</h3>
+    <div class="opciones">
+      <label class="op"><input type="radio" name="forma" value="credito" checked> <b>A crédito</b></label>
+      <label class="op"><input type="radio" name="forma" value="contado"> <b>Pagada ya</b></label>
+    </div>
+    <div id="o-credito" class="row" style="gap:8px;align-items:center">Plazo <input class="input" name="plazo" value="15" style="width:70px"> días</div>
+    <div id="o-contado" hidden>
+      <div class="field"><label>Medio</label><select class="input" name="medio_id"><option value="">— Elige —</option>{% for m in medios %}<option value="{{ m.id }}" data-ef="{{ 1 if m.es_efectivo else 0 }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+      <div class="field" id="f-fuente"><label>¿De dónde sale?</label><select class="input" name="fuente">
+        <option value="mayor">Caja mayor</option><option value="caja" {{ 'disabled' if not turno }}>Caja del día{{ ' (cerrada)' if not turno }}</option></select></div>
+    </div>
+    <button class="btn lg" id="b-aprobar" style="width:100%;margin-top:12px">✅ Aprobar y cargar al inventario</button>
+    <p class="hint" style="margin-bottom:0">Queda como una compra nueva con el PDF adjunto, lista para 🔍 Verificar mercancía cuando llegue. La app se acuerda de cada emparejamiento para la próxima cotización.</p>
+  </div>
+  {% else %}
+  <div class="card">{% if q.estado == 'aprobada' and q.compra %}✔ Ya se cargó como <a href="{{ url_for('compra_detalle', cid=q.compra_id) }}">compra C-{{ '%05d' % q.compra.numero }}</a>.{% else %}Esta cotización se descartó.{% endif %}</div>
+  {% endif %}
+</form>
+{% if q.estado == 'pendiente' %}
+<form id="f-faltantes" method="post" action="{{ url_for('cotprov_crear_faltantes', qid=q.id) }}" onsubmit="return confirm('Se van a crear como repuestos NUEVOS todas las líneas que no tienen repuesto, con el nombre y código del proveedor y el siguiente código interno de la app. Revisa antes que no estén ya creados con otro nombre. ¿Continuar?')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"></form>
+<form method="post" action="{{ url_for('cotprov_descartar', qid=q.id) }}" onsubmit="return confirm('¿Descartar esta cotización? No se carga nada al inventario.')" style="text-align:center;margin:8px 0 24px">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn ghost sm">🗑 Descartar cotización</button></form>
+{% endif %}
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<style>
+.cot-item{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 0;border-top:1px solid #eee;color:inherit;text-decoration:none}
+.cot-item:first-of-type{border-top:0}
+</style>
+{% if q %}
+<style>
+.cab{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.cab .tot{font-size:1.3rem}
+.progreso{padding:12px 16px}
+.progreso .barra{height:8px;background:#eee;border-radius:6px;margin-top:6px;overflow:hidden}
+.progreso .barra i{display:block;height:100%;background:#178a4c;width:0;transition:width .2s}
+.ln{padding:12px 14px;margin-bottom:8px;border-left:4px solid #e0a800}
+.ln.ok{border-left-color:#178a4c}
+.progreso{position:sticky;top:64px;z-index:5}
+.ln-top{display:flex;justify-content:space-between;gap:10px;font-size:.92rem}
+.ln-prod{display:flex;gap:6px;align-items:center;margin-top:8px}
+.ln-prod .prod{flex:1;min-width:0}
+.ln .ico::before{content:"⚠"}
+.ln.ok .ico::before{content:"✔";color:#178a4c}
+.nowrap{white-space:nowrap}
+.b-copiar{border:1px solid #ddd;background:#fff;border-radius:6px;padding:1px 6px;font-size:.85rem;cursor:pointer;vertical-align:middle}
+.b-copiar.ok{background:#e6f4ea;border-color:#178a4c}
+.buscar .res{max-height:200px;overflow:auto;border:1px solid #eee;border-radius:8px;margin-top:4px}
+.buscar .res button{display:block;width:100%;text-align:left;border:0;background:#fff;padding:8px;cursor:pointer;font-size:.88rem}
+.buscar .res button:hover{background:#fff8dc}
+.opciones{display:flex;gap:10px;margin-bottom:10px}
+.op{flex:1;border:1px solid #ddd;border-radius:10px;padding:10px;cursor:pointer}
+.op:has(input:checked){border-color:#e0a800;background:#fff8dc}
+</style>
+<script>
+(function(){
+  const lineas = [...document.querySelectorAll('.ln')];
+  function estado(){
+    let ok = 0;
+    lineas.forEach(d => { const v = !!d.querySelector('.prod').value; d.classList.toggle('ok', v); if (v) ok++; });
+    const falta = lineas.length - ok, solo = document.getElementById('solo-faltan').checked;
+    lineas.forEach(d => d.hidden = solo && d.classList.contains('ok') && !d.contains(document.activeElement));
+    document.getElementById('p-txt').innerHTML = falta ? '<b>' + falta + '</b> línea(s) sin repuesto · ' + ok + ' de ' + lineas.length + ' listas' : '<b style="color:#178a4c">✔ Todas las líneas tienen repuesto</b>';
+    document.getElementById('p-bar').style.width = (100 * ok / lineas.length) + '%';
+    const b = document.getElementById('b-aprobar'); if (!b) return; b.disabled = !!falta;
+    b.textContent = falta ? 'Faltan ' + falta + ' por emparejar' : '✅ Aprobar y cargar al inventario';
+  }
+  lineas.forEach(d => {
+    const sel = d.querySelector('.prod'), box = d.querySelector('.buscar'), q = box.querySelector('.q'), res = box.querySelector('.res');
+    const texto = d.querySelector('[name^=texto_]').value;
+    const guardar = async () => { estado();
+      try { await fetch('{{ url_for("cotprov_elegir", qid=q.id) if q else "" }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+        body: JSON.stringify({i: +d.dataset.i, producto_id: sel.value ? +sel.value : null})}); } catch (e) { alert('No se pudo guardar: revisa la conexión.'); } };
+    sel.addEventListener('change', guardar);
+    d.querySelector('.b-copiar').onclick = async ev => { const b = ev.currentTarget;
+      try { await navigator.clipboard.writeText(texto); }
+      catch (e) { const t = document.createElement('textarea'); t.value = texto; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }
+      b.textContent = '✔ Copiado'; b.classList.add('ok'); setTimeout(() => { b.textContent = '📋'; b.classList.remove('ok'); }, 1500); };
+    d.querySelector('.b-buscar').onclick = () => { box.hidden = !box.hidden; if (!box.hidden) { q.value = texto.split(' ').slice(0, 2).join(' '); q.dispatchEvent(new Event('input')); q.focus(); } };
+    let t; q.addEventListener('input', () => { clearTimeout(t); t = setTimeout(async () => {
+      const l = await (await fetch('{{ url_for("api_productos") }}?q=' + encodeURIComponent(q.value))).json();
+      res.innerHTML = ''; l.slice(0, 15).forEach(p => { const b = document.createElement('button'); b.type = 'button';
+        b.textContent = (p.interno || p.codigo) + ' · ' + p.nombre;
+        b.onclick = () => { let o = [...sel.options].find(x => x.value == p.id); if (!o) { o = new Option(b.textContent, p.id); sel.add(o); }
+          sel.value = p.id; box.hidden = true; guardar(); }; res.appendChild(b); });
+      if (!l.length) res.innerHTML = '<div class="muted" style="padding:8px">Sin resultados · usa ＋ Nuevo</div>'; }, 200); });
+    d.querySelector('.b-crear').onclick = async () => {
+      const nombre = prompt('Nombre del repuesto nuevo:', texto); if (!nombre) return;
+      const costo = num(d.querySelector('[name^=costo_]').value);
+      const r = await fetch('{{ url_for("api_producto_nuevo") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+        body: JSON.stringify({nombre, codigo: '', precio: Math.round(costo * 1.3 / 100) * 100})});
+      const j = await r.json(); if (!r.ok || !j.ok) { alert(j.error || (j.errores || []).join(' ') || 'No se pudo crear'); return; }
+      const o = new Option((j.producto.interno || '') + ' · ' + j.producto.nombre + ' (nuevo)', j.producto.id); sel.add(o); sel.value = j.producto.id; guardar(); };
+  });
+  if (!document.getElementById('b-aprobar')) { estado(); document.querySelectorAll('.ln select,.ln .btn').forEach(e => e.disabled = true); return; }
+  const forma = () => document.querySelector('[name=forma]:checked').value;
+  const medio = document.querySelector('[name=medio_id]');
+  function pago(){
+    document.getElementById('o-credito').hidden = forma() !== 'credito';
+    document.getElementById('o-contado').hidden = forma() !== 'contado';
+    const o = medio.selectedOptions[0];
+    document.getElementById('f-fuente').hidden = !(o && o.dataset.ef === '1');   // BOLD/Nequi… salen siempre de la caja mayor
+  }
+  document.querySelectorAll('[name=forma]').forEach(r => r.addEventListener('change', pago)); medio.addEventListener('change', pago);
+  document.getElementById('f-cruce').addEventListener('submit', e => {
+    if (forma() === 'contado' && !medio.value) { e.preventDefault(); alert('Elige el medio con que se pagó.'); return; }
+    document.getElementById('b-aprobar').disabled = true;
+  });
+  document.getElementById('solo-faltan').addEventListener('change', estado);
+  pago(); estado();
+})();
+</script>
+{% endif %}
+{% endblock %}

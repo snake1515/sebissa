@@ -12,22 +12,46 @@
     <a class="btn sec" href="{{ url_for('producto_form', virtual=1) }}">＋ Repuesto virtual</a>
     <a class="btn" href="{{ url_for('producto_form') }}">＋ Repuesto</a>{% endif %}</div>
 </div>
+{% if n_genericas and filtro != 'generica' %}
+<div class="card" style="border-left:4px solid #e0a800;background:#fff8e1;padding:12px 16px;margin-bottom:12px">
+  ⚠️ <b>{{ n_genericas }} repuesto(s) tienen foto genérica</b> (de referencia, no del producto real).
+  Cuando puedas, tómales una foto propia y súbela. <a href="{{ url_for('productos', f='generica') }}">Ver cuáles →</a>
+</div>
+{% endif %}
 <form class="filters">
-  <input class="input" name="q" value="{{ q }}" placeholder="Código, nombre, marca, moto, ubicación…" style="max-width:340px">
+  <input class="input" name="q" value="{{ q }}" placeholder="{{ 'Busca el que tienes en la mano: código, nombre o código de barras' if filtro == 'sinref' else 'Código, nombre, marca, moto, ubicación…' }}" style="max-width:{{ 460 if filtro == 'sinref' else 340 }}px"{{ ' autofocus' if filtro == 'sinref' }}>
   <select class="input" name="cat" style="max-width:220px"><option value="">Todas las categorías</option>{% for c in categorias %}<option value="{{ c.id }}" {{ 'selected' if cat == c.id }}>{{ c.nombre }}</option>{% endfor %}</select>
   <input type="hidden" name="f" value="{{ filtro }}">
   <button class="btn dark">Buscar</button>
 </form>
 <div class="tabs">
-  {% for k, l in [('', 'Activos'), ('bajos', 'Bajo mínimo'), ('agotados', 'Agotados'), ('virtual', 'Bodega virtual'), ('sinfoto', 'Sin foto'), ('inactivos', 'Inactivos')] %}
+  {% for k, l in [('', 'Activos'), ('bajos', 'Bajo mínimo'), ('agotados', 'Agotados'), ('fisico', 'En bodega física'), ('promo', '🔥 Comprado en promo'), ('virtual', 'Bodega virtual'), ('sinfoto', 'Sin foto'), ('generica', 'Foto genérica'), ('sinprecio', 'Sin precio'), ('sinref', '🏍 Sin referenciar (' ~ n_sinref ~ ')'), ('inactivos', 'Inactivos')] %}
   <a class="{{ 'on' if filtro == k }}" href="{{ url_for('productos', f=k, q=q, cat=cat) }}">{{ l }}</a>{% endfor %}
 </div>
+{% if filtro == 'sinref' %}
+<div class="card" style="border-left:4px solid #1d6fd8;background:#eef5ff;padding:12px 16px;margin-bottom:12px">
+  🏍 <b>Referenciación:</b> busca arriba el repuesto que tienes en la mano (por código, nombre o escaneando el código de barras),
+  toca <b>📷 Foto</b> si le falta la imagen, llena <b>Motos donde sirve</b> y <b>Equivalencias</b> (las dos son obligatorias; la referencia es opcional) y dale <b>Guardar</b> (o Enter). La búsqueda se queda dentro de este filtro.
+  Quedan <b id="ref-quedan">{{ n_sinref }}</b> sin referenciar. Cada cambio queda en el <a href="{{ url_for('referencias_historial') }}">historial de referencias</a>.
+</div>
+{% endif %}
 <div class="card"><div class="table-wrap"><table>
   <thead><tr><th></th><th>Código</th><th>Repuesto</th><th>Ubicación</th><th class="num">Stock</th>{% if current_user.ve_costos %}<th class="num">Costo prom.</th>{% endif %}<th class="num">Detal</th><th class="num">Mayor</th><th class="num">Taller</th>{% if current_user.ve_costos %}<th class="num">Margen</th>{% endif %}</tr></thead>
   <tbody>{% for p in productos %}<tr class="clic" onclick="location.href='{{ url_for('producto_detalle', pid=p.id) }}'">
-    <td><img class="thumb" src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v) if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" alt="" loading="lazy"></td>
+    <td>{% if filtro == 'sinref' and current_user.puede('bodega') and not p.imagen_v %}<label class="foto-rap" onclick="event.stopPropagation()" title="Tomar o subir foto">
+      <img class="thumb" src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v, s='t') if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" alt="" loading="lazy">
+      <span class="btn ghost sm">📷 Foto</span>
+      <input type="file" accept="image/*" hidden data-pid="{{ p.id }}" onchange="subirFoto(this)"></label>
+    {% else %}<img class="thumb" src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v, s='t') if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" alt="" loading="lazy">{% endif %}</td>
     <td class="mono"><b>{{ p.codigo_interno or '' }}</b>{% if p.codigo != p.codigo_interno %}<br><small class="muted">{{ p.codigo }}</small>{% endif %}</td>
-    <td><a href="{{ url_for('producto_detalle', pid=p.id) }}"><b>{{ p.nombre }}</b></a>{% if p.virtual %} <span class="badge virtual">Virtual</span>{% endif %}<br><small class="muted">{{ p.marca or '' }}{% if p.compatibilidad %} · 🏍 {{ p.compatibilidad|truncate(60) }}{% endif %}{% if p.equivalencias %}<br>🔁 {{ p.lista_equivalencias|join(', ')|truncate(80) }}{% endif %}</small></td>
+    <td><a href="{{ url_for('producto_detalle', pid=p.id) }}"><b>{{ p.nombre }}</b></a>{% if p.virtual %} <span class="badge virtual">Virtual</span>{% endif %}{% if p.imagen_lote == 'generica' %} <span class="badge warn">Foto genérica</span>{% endif %}{% if p.promo_compra and not p.virtual and (p.stock or 0) > 0 %} <span class="badge" style="background:#ff6d00;color:#fff">🔥 Moverla</span>{% endif %}<br><small class="muted">{{ p.marca or '' }}{% if p.compatibilidad %} · 🏍 {{ p.compatibilidad|truncate(60) }}{% endif %}{% if p.equivalencias %}<br>🔁 {{ p.lista_equivalencias|join(', ')|truncate(80) }}{% endif %}</small>
+    {% if filtro == 'sinref' and current_user.puede('bodega') %}
+    <form class="refrap" data-pid="{{ p.id }}" onclick="event.stopPropagation()" onsubmit="guardarRef(this);return false">
+      <input class="input" name="referencia" value="{{ p.referencia or '' }}" placeholder="Referencia (opcional)" maxlength="80" style="max-width:170px">
+      <input class="input" name="compatibilidad" value="{{ p.compatibilidad or '' }}" placeholder="Motos donde sirve * (ej. Boxer 100, CT 100)" maxlength="400" style="flex:1;min-width:200px">
+      <input class="input" name="equivalencias" value="{{ p.lista_equivalencias|join(', ') }}" placeholder="Equivalencias * : modelos separados por coma (salen aparte en la tienda)" style="flex:1 1 100%;min-width:200px">
+      <button class="btn sm">Guardar</button><span class="refok"></span>
+    </form>{% endif %}</td>
     <td>{{ p.ubicacion or '' }}</td>
     <td class="num">{% if p.virtual %}<span class="muted">virtual</span>{% else %}<b class="{{ 'neg' if p.stock <= 0 else ('' if not p.bajo_minimo else 'neg') }}">{{ p.stock|cant }}</b>{% endif %}{% if p.bajo_minimo %} <span class="badge err">mín {{ p.stock_minimo|cant }}</span>{% endif %}{% if reservado.get(p.id) %}<br><small class="muted">{{ reservado[p.id]|cant }} apartado(s)</small>{% endif %}</td>
     {% if current_user.ve_costos %}<td class="num">{{ p.costo_ref|pesos }}{% if p.virtual %}<br><small class="muted">virtual</small>{% endif %}</td>{% endif %}
@@ -35,4 +59,64 @@
     {% if current_user.ve_costos %}<td class="num">{% if p.margen_detal is not none and p.costo_ref %}<span class="{{ 'neg' if p.margen_detal < 10 }}">{{ p.margen_detal|round|int }} %</span>{% endif %}</td>{% endif %}
   </tr>{% else %}<tr><td colspan="10" class="empty">No hay repuestos aquí. {% if current_user.puede('bodega') %}<a href="{{ url_for('producto_form') }}">Crea el primero</a> o <a href="{{ url_for('productos_importar') }}">cárgalos con un archivo CSV</a>.{% endif %}</td></tr>{% endfor %}</tbody>
 </table></div>{% if total > productos|length %}<p class="muted">Mostrando {{ productos|length }} de {{ total }}. Usa la búsqueda para encontrar el resto.</p>{% endif %}</div>
+{% if filtro == 'sinref' %}
+<style>.refrap{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;align-items:center}.refrap .input{padding:6px 8px;font-size:.9rem}
+tr.referenciado{background:#eefaf2}tr.referenciado .refok{color:#178a4c;font-weight:600}
+.foto-rap{display:flex;flex-direction:column;align-items:center;gap:4px;cursor:pointer}.foto-rap .btn{white-space:nowrap}
+.foto-rap.subiendo{opacity:.5;pointer-events:none}
+tr.saliendo{opacity:0;transition:opacity .4s}</style>
+<script>
+// achica la foto del celular antes de subirla (más rápido con datos); el servidor la optimiza igual que en la ficha
+function achicar(file, lado){
+  return new Promise(res => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, lado / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      c.toBlob(b => res(b || file), 'image/jpeg', 0.9);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); res(file); };
+    img.src = url;
+  });
+}
+async function subirFoto(inp){
+  const file = inp.files && inp.files[0]; if (!file) return;
+  const lab = inp.closest('.foto-rap'), btn = lab.querySelector('.btn'), txt = btn.textContent;
+  lab.classList.add('subiendo'); btn.textContent = 'Subiendo…';
+  try {
+    const fd = new FormData(); fd.append('foto', await achicar(file, 1600), 'foto.jpg');
+    const r = await fetch('/api/productos/' + inp.dataset.pid + '/foto', {method: 'POST', headers: {'X-CSRF-Token': CSRF}, body: fd});
+    const j = await r.json(); if (!r.ok || !j.ok) throw new Error(j.error || 'No se pudo subir');
+    lab.querySelector('img').src = j.mini; btn.textContent = '✔ Foto lista';
+  } catch (e) { btn.textContent = '⚠ ' + e.message; setTimeout(() => btn.textContent = txt, 4000); }
+  finally { lab.classList.remove('subiendo'); inp.value = ''; }
+}
+async function guardarRef(f){
+  const b = f.querySelector('button'), ok = f.querySelector('.refok');
+  const datos = {referencia: f.referencia.value.trim(), compatibilidad: f.compatibilidad.value.trim(), equivalencias: f.equivalencias.value.trim()};
+  if (!datos.referencia && !datos.compatibilidad && !datos.equivalencias) { f.compatibilidad.focus(); return false; }
+  b.disabled = true;
+  try {
+    const r = await fetch('/api/productos/' + f.dataset.pid + '/referencia', {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF}, body: JSON.stringify(datos)});
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || 'No se pudo guardar');
+    const tr = f.closest('tr'); const ya = tr.classList.contains('referenciado');
+    if (!j.completo) {
+      const falta = [!j.compatibilidad && 'motos donde sirve', !j.equivalencias && 'equivalencias'].filter(Boolean).join(' y ');
+      ok.textContent = '✔ guardado · falta ' + falta; ok.style.color = '#8a6d00';
+      (j.compatibilidad ? f.equivalencias : f.compatibilidad).focus(); return false;
+    }
+    tr.classList.add('referenciado'); ok.textContent = '✔ referenciado'; ok.style.color = '';
+    if (!ya) { const q = document.getElementById('ref-quedan'); q.textContent = Math.max(0, (+q.textContent || 0) - 1); }
+    // ya quedó referenciado: sale de la lista (se ve el ✔ un momento y desaparece)
+    setTimeout(() => { tr.classList.add('saliendo'); setTimeout(() => tr.remove(), 400); }, 900);
+    const bus = document.querySelector('form.filters input[name=q]'); if (bus) { bus.focus(); bus.select(); }
+  } catch (e) { ok.textContent = '⚠ ' + e.message; ok.style.color = '#c0392b'; }
+  finally { b.disabled = false; }
+  return false;
+}
+</script>
+{% endif %}
 {% endblock %}

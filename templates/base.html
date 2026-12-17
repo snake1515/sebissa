@@ -4,9 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{{ cfg.nombre }}{% endblock %} · {{ cfg.nombre }}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700&family=Orbitron:wght@700;900&display=swap" rel="stylesheet">
+  <link rel="preload" href="{{ url_for('static', filename='fonts/barlow-500.woff2') }}" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=STATIC_V) }}">
   <style>{{ tema_css|safe }}</style>
   <link rel="icon" type="image/png" href="{{ url_for('logo', v=cfg.logo_v, f='c') if cfg.logo_v else url_for('static', filename='favicon-64.png', v=STATIC_V) }}">
@@ -18,9 +16,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="{{ cfg.nombre }}">
   <meta name="csrf" content="{{ csrf_token() }}">
+  <script>if (window.self !== window.top) document.documentElement.classList.add('embed');</script>
   {% block head %}{% endblock %}
 </head>
 <body>
+{% include "_iconos.html" %}
 {% set ep = request.endpoint or '' %}
 <input type="checkbox" id="menu-toggle">
 <label for="menu-toggle" class="overlay" aria-hidden="true"></label>
@@ -33,69 +33,77 @@
     <div class="brand"><img class="brand-logo" src="{{ url_for('logo', v=cfg.logo_v, f='c') }}" alt=""><div><b>{{ cfg.nombre }}</b><small>{{ cfg.eslogan or 'Repuestos para tu moto' }}</small></div></div>
     <div class="speed-stripe"></div>
     <nav class="nav">
-      <a href="{{ url_for('mensajes') }}" class="{{ 'on' if ep == 'mensajes' }}"><span class="ico">✉</span>Mensajes{% if MENSAJES_PEND %}<span class="cnt">{{ MENSAJES_PEND }}</span>{% endif %}</a>
+      <a href="{{ url_for('mensajes') }}" class="{{ 'on' if ep == 'mensajes' }}"><svg class="ico"><use href="#i-mail"/></svg>Mensajes{% if MENSAJES_PEND %}<span class="cnt">{{ MENSAJES_PEND }}</span>{% endif %}</a>
       {% if current_user.puede('cajero') %}
-      <a href="{{ url_for('pos') }}" class="pos-link">▶ Vender (POS)</a>
+      <a href="{{ url_for('pos') }}" class="pos-link"><svg class="ico"><use href="#i-scan-barcode"/></svg>Vender (POS)</a>
       <div class="caja-pill {{ '' if TURNO else 'off' }}"><span class="dot"></span>{% if TURNO %}Caja #{{ TURNO.numero }} abierta{% else %}Caja cerrada{% endif %}</div>
       {% endif %}
       {% if current_user.puede('admin') %}
       <div class="nav-sep">Negocio</div>
-      <a href="{{ url_for('panel') }}" class="{{ 'on' if ep == 'panel' }}"><span class="ico">◧</span>Resumen</a>
-      <a href="{{ url_for('reportes') }}" class="{{ 'on' if ep.startswith('reportes') }}"><span class="ico">▤</span>Reportes</a>
+      <a href="{{ url_for('panel') }}" class="{{ 'on' if ep == 'panel' }}"><svg class="ico"><use href="#i-layout-dashboard"/></svg>Resumen</a>
+      <a href="{{ url_for('reportes') }}" class="{{ 'on' if ep.startswith('reportes') }}"><svg class="ico"><use href="#i-chart-column"/></svg>Reportes</a>
       {% endif %}
       {% if current_user.puede('cajero') %}
       <div class="nav-sep">Ventas</div>
-      <a href="{{ url_for('caja') }}" class="{{ 'on' if ep in ('caja', 'turnos', 'turno_detalle') }}"><span class="ico">⊟</span>Caja y cuadre</a>
-      <a href="{{ url_for('ventas') }}" class="{{ 'on' if ep in ('ventas', 'venta_detalle') }}"><span class="ico">$</span>Ventas</a>
-      {% if cfg.fe_activa %}<a href="{{ url_for('facturacion_dian') }}" class="{{ 'on' if ep == 'facturacion_dian' }}"><span class="ico">§</span>Factura DIAN{% if FE_PEND %}<span class="cnt">{{ FE_PEND }}</span>{% endif %}</a>{% endif %}
-      <a href="{{ url_for('pedidos') }}" class="{{ 'on' if ep.startswith('pedido') }}"><span class="ico">🛒</span>Pedidos (web y ruta){% if PEDIDOS_PEND %}<span class="cnt">{{ PEDIDOS_PEND }}</span>{% endif %}</a>
-      <a href="{{ url_for('cotizaciones') }}" class="{{ 'on' if ep.startswith('cotizacion') }}"><span class="ico">✎</span>Cotizaciones</a>
-      <a href="{{ url_for('cartera') }}" class="{{ 'on' if ep == 'cartera' }}"><span class="ico">⏳</span>Cartera (crédito)</a>
-      <a href="{{ url_for('clientes') }}" class="{{ 'on' if ep.startswith('cliente') }}"><span class="ico">☺</span>Clientes</a>
-      {% if EMPRESA %}<a href="{{ url_for('tienda') }}" target="_blank"><span class="ico">↗</span>Tienda online</a>{% endif %}
+      <a href="{{ url_for('caja') }}" class="{{ 'on' if ep in ('caja', 'turnos', 'turno_detalle') }}"><svg class="ico"><use href="#i-calculator"/></svg>Caja y cuadre</a>
+      {% if current_user.puede('cajero') %}<a href="{{ url_for('caja_mayor') }}" class="{{ 'on' if ep == 'caja_mayor' }}"><svg class="ico"><use href="#i-vault"/></svg>Caja mayor</a>{% endif %}
+      <a href="{{ url_for('ventas') }}" class="{{ 'on' if ep in ('ventas', 'venta_detalle') }}"><svg class="ico"><use href="#i-receipt"/></svg>Ventas</a>
+      {% if cfg.fe_activa %}<a href="{{ url_for('facturacion_dian') }}" class="{{ 'on' if ep == 'facturacion_dian' }}"><svg class="ico"><use href="#i-file-text"/></svg>Factura DIAN{% if FE_PEND %}<span class="cnt">{{ FE_PEND }}</span>{% endif %}</a>{% endif %}
+      <a href="{{ url_for('pedidos') }}" class="{{ 'on' if ep.startswith('pedido') }}"><svg class="ico"><use href="#i-shopping-cart"/></svg>Pedidos (web y ruta){% if PEDIDOS_PEND %}<span class="cnt">{{ PEDIDOS_PEND }}</span>{% endif %}</a>
+      <a href="{{ url_for('cotizaciones') }}" class="{{ 'on' if ep.startswith('cotizacion') }}"><svg class="ico"><use href="#i-file-pen-line"/></svg>Cotizaciones</a>
+      <a href="{{ url_for('cartera') }}" class="{{ 'on' if ep == 'cartera' }}"><svg class="ico"><use href="#i-wallet"/></svg>Cartera (crédito)</a>
+      <a href="{{ url_for('cuentas_por_pagar') }}" class="{{ 'on' if ep == 'cuentas_por_pagar' }}"><svg class="ico"><use href="#i-hand-coins"/></svg>Cuentas por pagar</a>
+      <a href="{{ url_for('mecanico') }}" class="{{ 'on' if ep == 'mecanico' }}"><svg class="ico"><use href="#i-wallet"/></svg>Mano de obra mecánico{% if MO_PEND %}<span class="cnt" title="Por pagar al mecánico">{{ pesos(MO_PEND) }}</span>{% endif %}</a>
+      {% if current_user.corrige %}<a href="{{ url_for('caja_egresos') }}" class="{{ 'on' if ep == 'caja_egresos' }}"><svg class="ico"><use href="#i-arrow-up-from-line"/></svg>Egresos de caja</a>{% endif %}
+      {% if EMPRESA %}<a href="{{ url_for('tienda') }}" target="_blank"><svg class="ico"><use href="#i-store"/></svg>Tienda online</a>{% endif %}
+      <div class="nav-sep">Clientes y promos</div>
+      <a href="{{ url_for('clientes') }}" class="{{ 'on' if ep.startswith('cliente') }}"><svg class="ico"><use href="#i-users"/></svg>Clientes</a>
+      <a href="{{ url_for('recordatorios') }}" class="{{ 'on' if ep.startswith('recordatorio') }}"><svg class="ico"><use href="#i-bell"/></svg>Recordatorios{% if RECORDATORIOS_PEND %}<span class="cnt">{{ RECORDATORIOS_PEND }}</span>{% endif %}</a>
+      <a href="{{ url_for('prospectos') }}" class="{{ 'on' if ep.startswith('prospecto') }}"><svg class="ico"><use href="#i-megaphone"/></svg>Prospectos de redes</a>
+      <a href="{{ url_for('promos') }}" class="{{ 'on' if ep.startswith('promo') }}"><svg class="ico"><use href="#i-tag"/></svg>Promociones</a>
       {% endif %}
       {% if current_user.es_preventista %}
-      <a href="{{ url_for('mi_ruta') }}" class="pos-link">▶ Mi ruta de hoy</a>
+      <a href="{{ url_for('mi_ruta') }}" class="pos-link"><svg class="ico"><use href="#i-route"/></svg>Mi ruta de hoy</a>
       <div class="nav-sep">Preventa</div>
-      <a href="{{ url_for('mi_ruta') }}" class="{{ 'on' if ep in ('mi_ruta', 'preventa_pedido_form') }}"><span class="ico">⚑</span>Mi ruta</a>
-      <a href="{{ url_for('preventa_mis_pedidos') }}" class="{{ 'on' if ep == 'preventa_mis_pedidos' }}"><span class="ico">✎</span>Mis pedidos</a>
-      <a href="{{ url_for('preventa_cliente_nuevo') }}" class="{{ 'on' if ep == 'preventa_cliente_nuevo' }}"><span class="ico">＋</span>Cliente nuevo</a>
+      <a href="{{ url_for('mi_ruta') }}" class="{{ 'on' if ep in ('mi_ruta', 'preventa_pedido_form') }}"><svg class="ico"><use href="#i-route"/></svg>Mi ruta</a>
+      <a href="{{ url_for('preventa_mis_pedidos') }}" class="{{ 'on' if ep == 'preventa_mis_pedidos' }}"><svg class="ico"><use href="#i-clipboard-list"/></svg>Mis pedidos</a>
+      <a href="{{ url_for('preventa_cliente_nuevo') }}" class="{{ 'on' if ep == 'preventa_cliente_nuevo' }}"><svg class="ico"><use href="#i-user-plus"/></svg>Cliente nuevo</a>
       {% endif %}
       {% if current_user.puede('admin') %}
       <div class="nav-sep">Preventa</div>
-      <a href="{{ url_for('rutas') }}" class="{{ 'on' if ep.startswith('ruta') }}"><span class="ico">⚑</span>Rutas</a>
-      <a href="{{ url_for('mi_ruta') }}" class="{{ 'on' if ep == 'mi_ruta' }}"><span class="ico">⌖</span>Vista del preventista</a>
-      <a href="{{ url_for('preventa_reporte') }}" class="{{ 'on' if ep in ('preventa_reporte', 'preventa_mis_pedidos') }}"><span class="ico">▤</span>Reporte de preventa</a>
+      <a href="{{ url_for('rutas') }}" class="{{ 'on' if ep.startswith('ruta') }}"><svg class="ico"><use href="#i-map"/></svg>Rutas</a>
+      <a href="{{ url_for('mi_ruta') }}" class="{{ 'on' if ep == 'mi_ruta' }}"><svg class="ico"><use href="#i-map-pin"/></svg>Vista del preventista</a>
+      <a href="{{ url_for('preventa_reporte') }}" class="{{ 'on' if ep in ('preventa_reporte', 'preventa_mis_pedidos') }}"><svg class="ico"><use href="#i-clipboard-check"/></svg>Reporte de preventa</a>
       {% endif %}
       {% if current_user.puede('cajero', 'bodega') %}
       <div class="nav-sep">Inventario</div>
-      <a href="{{ url_for('productos') }}" class="{{ 'on' if ep.startswith('producto') }}"><span class="ico">⚙</span>Repuestos</a>
-      <a href="{{ url_for('por_surtir') }}" class="{{ 'on' if ep == 'por_surtir' }}"><span class="ico">◌</span>Por surtir (virtual)</a>
+      <a href="{{ url_for('productos') }}" class="{{ 'on' if ep.startswith('producto') }}"><svg class="ico"><use href="#i-cog"/></svg>Repuestos</a>
+      <a href="{{ url_for('por_surtir') }}" class="{{ 'on' if ep == 'por_surtir' }}"><svg class="ico"><use href="#i-package-open"/></svg>Por surtir (virtual)</a>
       {% endif %}
       {% if current_user.puede('bodega') %}
-      <a href="{{ url_for('compras') }}" class="{{ 'on' if ep.startswith('compra') }}"><span class="ico">⇣</span>Compras</a>
-      <a href="{{ url_for('proveedores') }}" class="{{ 'on' if ep.startswith('proveedor') }}"><span class="ico">⛟</span>Proveedores</a>
-      <a href="{{ url_for('ajustes') }}" class="{{ 'on' if ep.startswith('ajuste') }}"><span class="ico">±</span>Ajustes</a>
-      <a href="{{ url_for('kardex') }}" class="{{ 'on' if ep == 'kardex' }}"><span class="ico">≡</span>Kardex</a>
-      {% if current_user.puede('bodega') %}<a href="{{ url_for('indicadores_inventario') }}" class="{{ 'on' if ep == 'indicadores_inventario' }}"><span class="ico">↻</span>Indicadores</a>{% endif %}
+      <a href="{{ url_for('compras') }}" class="{{ 'on' if ep.startswith('compra') }}"><svg class="ico"><use href="#i-shopping-bag"/></svg>Compras{% if COTIZ_PEND %}<span class="cnt" title="Cotizaciones por aprobar">{{ COTIZ_PEND }}</span>{% endif %}</a>
+      {% if current_user.rol == 'bodega' %}<a href="{{ url_for('cuentas_por_pagar') }}" class="{{ 'on' if ep == 'cuentas_por_pagar' }}"><svg class="ico"><use href="#i-hand-coins"/></svg>Cuentas por pagar</a>{% endif %}
+      <a href="{{ url_for('proveedores') }}" class="{{ 'on' if ep.startswith('proveedor') }}"><svg class="ico"><use href="#i-truck"/></svg>Proveedores</a>
+      <a href="{{ url_for('ajustes') }}" class="{{ 'on' if ep.startswith('ajuste') }}"><svg class="ico"><use href="#i-sliders-horizontal"/></svg>Ajustes</a>
+      <a href="{{ url_for('kardex') }}" class="{{ 'on' if ep == 'kardex' }}"><svg class="ico"><use href="#i-list"/></svg>Kardex</a>
+      {% if current_user.puede('bodega') %}<a href="{{ url_for('indicadores_inventario') }}" class="{{ 'on' if ep == 'indicadores_inventario' }}"><svg class="ico"><use href="#i-gauge"/></svg>Indicadores</a>{% endif %}
       {% endif %}
       {% if current_user.puede('admin') %}
       <div class="nav-sep">Administración</div>
-      <a href="{{ url_for('empleados') }}" class="{{ 'on' if ep.startswith('empleado') }}"><span class="ico">♟</span>Empleados</a>
-      <a href="{{ url_for('nominas') }}" class="{{ 'on' if ep.startswith('nomina') }}"><span class="ico">✉</span>Nómina</a>
-      <a href="{{ url_for('gastos') }}" class="{{ 'on' if ep.startswith('gasto') }}"><span class="ico">↯</span>Gastos</a>
-      <a href="{{ url_for('inversion') }}" class="{{ 'on' if ep.startswith('inversion') }}"><span class="ico">◆</span>Inversión inicial</a>
-      <a href="{{ url_for('caja_egresos') }}" class="{{ 'on' if ep == 'caja_egresos' }}"><span class="ico">⇥</span>Egresos de caja</a>
-      <a href="{{ url_for('usuarios') }}" class="{{ 'on' if ep.startswith('usuario') }}"><span class="ico">⚿</span>Usuarios</a>
-      <a href="{{ url_for('configuracion') }}" class="{{ 'on' if ep == 'configuracion' }}"><span class="ico">⚒</span>Configuración</a>
+      <a href="{{ url_for('empleados') }}" class="{{ 'on' if ep.startswith('empleado') }}"><svg class="ico"><use href="#i-id-card"/></svg>Empleados</a>
+      <a href="{{ url_for('nominas') }}" class="{{ 'on' if ep.startswith('nomina') }}"><svg class="ico"><use href="#i-banknote"/></svg>Nómina</a>
+      <a href="{{ url_for('gastos') }}" class="{{ 'on' if ep.startswith('gasto') }}"><svg class="ico"><use href="#i-receipt-text"/></svg>Gastos{% if GASTOS_PEND %}<span class="cnt" title="Gastos por aprobar">{{ GASTOS_PEND }}</span>{% endif %}</a>
+      <a href="{{ url_for('inversion') }}" class="{{ 'on' if ep.startswith('inversion') }}"><svg class="ico"><use href="#i-piggy-bank"/></svg>Inversión inicial</a>
+      <a href="{{ url_for('caja_egresos') }}" class="{{ 'on' if ep == 'caja_egresos' }}"><svg class="ico"><use href="#i-arrow-up-from-line"/></svg>Egresos de caja</a>
+      <a href="{{ url_for('usuarios') }}" class="{{ 'on' if ep.startswith('usuario') }}"><svg class="ico"><use href="#i-key-round"/></svg>Usuarios</a>
+      <a href="{{ url_for('configuracion') }}" class="{{ 'on' if ep == 'configuracion' }}"><svg class="ico"><use href="#i-settings"/></svg>Configuración</a>
       {% endif %}
     </nav>
     <div class="me">
-      <b>{{ current_user.nombre }}</b>
-      <span>{{ current_user.rol_nombre }}</span><br>
-      <a href="{{ url_for('cuenta') }}">Mi clave</a> · <a href="{{ url_for('logout') }}">Salir</a>
-      {% if current_user.rol == 'superadmin' %}<br><a href="{{ url_for('sg_salir') }}">⟵ Panel SoftGest</a>{% endif %}
-      <div style="margin-top:8px;opacity:.6;font-size:.72rem">MotoControl · SoftGest</div>
+      <a class="me-av" href="{{ url_for('cuenta') }}" title="Mi clave">{{ current_user.nombre[:1]|upper }}</a>
+      <div class="me-txt"><b>{{ current_user.nombre }}</b><span>{{ current_user.rol_nombre }}</span></div>
+      <a class="me-out" href="{{ url_for('logout') }}" title="Salir" aria-label="Salir"><svg class="ico"><use href="#i-log-out"/></svg></a>
+      {% if current_user.rol == 'superadmin' %}<div style="margin-top:6px"><a href="{{ url_for('sg_salir') }}" style="color:var(--nav-ink)">⟵ Panel SoftGest</a></div>{% endif %}
     </div>
   </aside>
   <main class="main">
@@ -112,7 +120,7 @@
   </main>
 </div>
 <script>
-  const CSRF = document.querySelector('meta[name=csrf]').content;
+  var CSRF = document.querySelector('meta[name=csrf]').content;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const COP = v => (v < -0.5 ? '-$ ' : '$ ') + Math.round(Math.abs(v || 0)).toLocaleString('es-CO');
   const NUM = (v, d = 2) => (v || 0).toLocaleString('es-CO', { maximumFractionDigits: d });
@@ -122,6 +130,15 @@
     else if (s.includes(',')) s = s.replace(',', '.');
     else if ((s.match(/\./g) || []).length > 1 || /\.\d{3}$/.test(s)) s = s.replace(/\./g, '');
     const x = parseFloat(s); return isNaN(x) ? 0 : x; };
+  // abre el chat de WhatsApp con el mensaje escrito: en el computador en WhatsApp Web (siempre la misma pestaña), en el celular en la app
+  function abrirWA(tel, msg) {
+    const movil = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const t = String(tel || '').replace(/\D/g, ''), m = encodeURIComponent(msg || '');
+    const url = movil ? `https://wa.me/${t}?text=${m}` : `https://web.whatsapp.com/send?phone=${t}&text=${m}`;
+    const w = window.open(url, 'whatsapp');
+    if (!w) location.href = url;
+    return w;
+  }
   async function postJSON(url, data) {
     const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF }, body: JSON.stringify(data) });
     let j = {}; try { j = await r.json(); } catch (e) { j = { ok: false, errores: ['Error de conexión. Intenta de nuevo.'] }; }
@@ -162,6 +179,191 @@
 {% if IMPRIMIR_AUTO %}<script>window.addEventListener('load', () => imprimirEnIframe({{ IMPRIMIR_AUTO|tojson }}));</script>
 {% elif CAJON_AUTO %}<script>window.addEventListener('load', () => abrirCajon());</script>{% endif %}
 <script src="{{ url_for('static', filename='formato.js', v=STATIC_V) }}"></script>
+{% if current_user.is_authenticated %}
+<div id="cola-banda" class="cola-banda no-print" style="display:none"></div>
+<script>
+  // 📦 cola sin conexión: aperturas de caja y ventas del POS que no pudieron enviarse.
+  // Se envían solas cada 15 s y al volver el internet, en orden (primero la apertura), aunque el modo esté apagado.
+  window.MSCola = (() => {
+    const K = 'ms_cola_ventas', URLS = { venta: '{{ url_for('pos_venta') }}', apertura: '{{ url_for('pos_abrir_caja_offline') }}' };
+    const leer = () => { try { return JSON.parse(localStorage.getItem(K) || '[]'); } catch (e) { return []; } };
+    const guardar = c => { try { localStorage.setItem(K, JSON.stringify(c)); return true; } catch (e) { return false; } };
+    let enCurso = false, estado = '';   // '' | 'red' | 'login'
+    const ventas = c => c.filter(x => (x.tipo || 'venta') === 'venta');
+    function pintar() {
+      const c = leer(), b = document.getElementById('cola-banda'); if (!b) return;
+      const err = c.filter(x => x.error), pend = ventas(c).filter(x => !x.error), ap = c.find(x => x.tipo === 'apertura' && !x.error);
+      document.documentElement.classList.toggle('con-cola', !!c.length);
+      if (!c.length) { b.style.display = 'none'; return; }
+      b.style.display = '';
+      b.className = 'cola-banda no-print' + (err.length ? ' mal' : '');
+      const sum = COP(pend.reduce((a, x) => a + (x.total || 0), 0));
+      b.innerHTML = (estado === 'login' ? '🔒 <b>Inicia sesión otra vez para enviar lo pendiente.</b> <a class="btn sm" href="/login">Iniciar sesión</a> ' : '')
+        + (ap ? `🔓 Caja abierta sin conexión (base ${COP(ap.base || 0)}, ${ap.hora}) · ` : '')
+        + (pend.length ? `⏳ <b>${pend.length} venta${pend.length > 1 ? 's' : ''} sin enviar</b> (${sum}) · se envían solas cuando vuelva el internet. <b>No borres este navegador.</b> ` : (ap ? 'se registra sola cuando vuelva el internet. ' : ''))
+        + err.map(x => `<div>⚠ ${x.tipo === 'apertura' ? 'Apertura de caja' : 'Venta de ' + COP(x.total || 0)} (${x.hora}) no se pudo registrar: ${esc((x.error || []).join(' '))} <button type="button" class="btn sm ghost" data-cola-reint="${x.uid}">Reintentar</button> <button type="button" class="btn sm ghost" data-cola-quitar="${x.uid}">Descartar</button></div>`).join('')
+        + ((pend.length || ap) && estado !== 'login' ? ' <button type="button" class="btn sm sec" data-cola-ya>Enviar ahora</button>' : '');
+    }
+    async function tokenFresco() {
+      try { const r = await fetch('{{ url_for('csrf_json') }}', { cache: 'no-store' }); if (r.redirected || !r.ok) return null; const j = await r.json(); if (j.csrf) window.CSRF = j.csrf; return j.csrf; }
+      catch (e) { return undefined; }
+    }
+    async function enviarUna(x) {
+      let r;
+      try { r = await fetch(URLS[x.tipo || 'venta'], { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.CSRF }, body: JSON.stringify(x.datos) }); }
+      catch (e) { return 'red'; }
+      if (r.redirected && /\/login/.test(r.url)) return 'login';
+      if (r.status >= 500 || r.status === 0) return 'red';
+      let j = null; try { j = await r.json(); } catch (e) { return 'red'; }
+      if (j && j.ok) return j;
+      return { error: (j && j.errores) || ['Error ' + r.status] };
+    }
+    async function sincronizar() {
+      if (enCurso || !leer().some(x => !x.error)) return; enCurso = true;
+      try {
+        const tk = await tokenFresco();
+        if (tk === undefined) { estado = 'red'; return; }
+        if (tk === null) { estado = 'login'; return; }
+        estado = '';
+        for (const x of leer()) {
+          if (x.error) { if (x.tipo === 'apertura') break; continue; }   // sin apertura no se mandan las ventas
+          const res = await enviarUna(x);
+          if (res === 'red' || res === 'login') { estado = res; break; }
+          const c = leer(), i = c.findIndex(y => y.uid === x.uid); if (i < 0) continue;
+          if (res.error) { c[i].error = res.error; guardar(c); if (x.tipo === 'apertura') break; }
+          else {
+            c.splice(i, 1); guardar(c);
+            if (window.aviso) aviso(x.tipo === 'apertura' ? `✓ Caja #${res.numero} ${res.ya_estaba ? 'ya estaba abierta' : 'abierta'} en el sistema.`
+              : `✓ Venta sin conexión enviada: <b>${esc(res.folio)}</b> por ${COP(res.total)}${res.repetida ? ' (ya estaba registrada)' : ''}.`);
+            document.dispatchEvent(new CustomEvent('ms-cola-enviada', { detail: { item: x, res } }));
+          }
+        }
+      } finally { enCurso = false; pintar(); }
+    }
+    const hora = () => new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' });
+    const ahoraISO = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+    function encolar(datos, total) {
+      const c = leer();
+      if (!c.some(x => x.uid === datos.uid)) c.push({ tipo: 'venta', uid: datos.uid, datos, total, hora: hora() });
+      const ok = guardar(c); pintar(); return ok;
+    }
+    function encolarApertura(base) {
+      const uid = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+      const c = leer(); c.unshift({ tipo: 'apertura', uid, base, hora: hora(), datos: { uid, base, hecha_en: ahoraISO() } });
+      const ok = guardar(c); pintar(); return ok;
+    }
+    document.addEventListener('click', e => {
+      const t = e.target;
+      if (t.matches('[data-cola-ya]')) sincronizar();
+      if (t.matches('[data-cola-reint]')) { const c = leer(); const x = c.find(y => y.uid === t.dataset.colaReint); if (x) { delete x.error; guardar(c); sincronizar(); } }
+      if (t.matches('[data-cola-quitar]') && confirm('¿Descartar? No quedará registrada en el sistema.')) { guardar(leer().filter(y => y.uid !== t.dataset.colaQuitar)); pintar(); }
+    });
+    window.addEventListener('online', sincronizar);
+    setInterval(sincronizar, 15000);
+    pintar(); setTimeout(sincronizar, 1500);
+    return { leer, encolar, encolarApertura, sincronizar, ahoraISO, pendientes: () => leer().length,
+             aperturaPendiente: () => leer().some(x => x.tipo === 'apertura') };
+  })();
+  // 💾 copia del POS para abrir sin internet (solo si el negocio activó «POS sin conexión»)
+  window.MS_OFFLINE_ON = {{ 'true' if cfg.pos_sin_conexion and current_user.puede('cajero') else 'false' }};
+  window.MSCopia = (() => {
+    const C = 'motocontrol-pos', TS = 'ms_copia_ts';
+    let memo = null;
+    async function leerCatalogo() {
+      if (memo) return memo;
+      try { const r = await caches.open(C).then(c => c.match('{{ url_for('pos_catalogo') }}')); if (r) memo = await r.json(); } catch (e) {}
+      return memo;
+    }
+    async function guardar(forzar) {
+      if (!window.MS_OFFLINE_ON || !('caches' in window)) return false;
+      const ultimo = +(localStorage.getItem(TS) || 0);
+      if (!forzar && Date.now() - ultimo < 5 * 60 * 1000) return false;
+      try {
+        const r = await fetch('{{ url_for('pos_catalogo') }}', { cache: 'no-store' });
+        if (!r.ok || r.redirected) return false;
+        const copia = r.clone(), j = await r.json();
+        const c = await caches.open(C);
+        await c.put('{{ url_for('pos_catalogo') }}', copia);
+        memo = j;
+        const pag = await fetch('{{ url_for('pos_offline') }}', { cache: 'no-store' });
+        if (pag.ok && !pag.redirected) await c.put('{{ url_for('pos_offline') }}', pag);
+        const recursos = new Set(['{{ url_for('static', filename='sin-foto.svg') }}', '/static/logo-192.png', '/static/offline.html']);
+        document.querySelectorAll('link[rel=stylesheet][href^="/static"], link[rel=preload][href^="/static"], link[rel=icon][href^="/static"], script[src^="/static"], img[src^="/static"], img.brand-logo')
+          .forEach(e => recursos.add(e.getAttribute('href') || e.getAttribute('src')));
+        await Promise.all([...recursos].map(u => c.match(u).then(ya => ya ? null : c.add(u)).catch(() => null)));
+        localStorage.setItem(TS, String(Date.now()));
+        document.dispatchEvent(new CustomEvent('ms-copia', { detail: j }));
+        return true;
+      } catch (e) { return false; }
+    }
+    if (window.MS_OFFLINE_ON) { setTimeout(() => guardar(false), 2500); setInterval(() => guardar(true), 5 * 60 * 1000); }
+    else if ('caches' in window && navigator.onLine) { caches.delete(C).catch(() => {}); try { localStorage.removeItem(TS); } catch (e) {} }
+    return { guardar, leerCatalogo };
+  })();
+</script>{% endif %}
+<div class="vmodal" id="vmodal" aria-hidden="true"><div class="vmodal-caja">
+  <div class="vmodal-bar"><b id="vmodal-tit"></b><a class="btn sm ghost" id="vmodal-abrir" href="#" title="Abrir en la página completa">↗ Abrir</a><button type="button" class="btn sm sec" id="vmodal-x">✕ Cerrar</button></div>
+  <iframe id="vmodal-fr" title="Detalle"></iframe></div></div>
+<script>
+  // <a href="…" data-modal="Título">: abre la página en una ventana encima, sin salir de la lista
+  (() => {
+    if (document.documentElement.classList.contains('embed')) {
+      // dentro de la ventana: los enlaces a otras secciones se abren en la página principal
+      document.addEventListener('click', e => { const a = e.target.closest('a[href]'); if (!a || a.target || a.hasAttribute('download')) return;
+        const u = new URL(a.href, location.href); if (u.origin === location.origin && u.pathname !== location.pathname && !a.closest('form')) { e.preventDefault(); window.top.location.href = a.href; } });
+      return;
+    }
+    const m = document.getElementById('vmodal'), fr = document.getElementById('vmodal-fr');
+    let cargas = 0;
+    fr.addEventListener('load', () => { cargas++; });
+    function cerrar() { m.classList.remove('on'); document.body.style.overflow = ''; const cambio = cargas > 1; fr.src = 'about:blank'; cargas = 0; if (cambio) location.reload(); }
+    document.addEventListener('click', e => {
+      const a = e.target.closest('a[data-modal]'); if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault(); cargas = 0;
+      document.getElementById('vmodal-tit').textContent = a.dataset.modal || '';
+      document.getElementById('vmodal-abrir').href = a.href;
+      fr.src = a.href; m.classList.add('on'); document.body.style.overflow = 'hidden';
+    });
+    document.getElementById('vmodal-x').onclick = cerrar;
+    m.addEventListener('click', e => { if (e.target === m) cerrar(); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && m.classList.contains('on')) cerrar(); });
+  })();
+</script>
+{% if ep not in ('pos', 'login', 'configuracion', 'panel') %}<script>
+  // 🔎 buscador por palabra en cualquier lista: filtra filas y tarjetas de la página (sin tildes, todas las palabras)
+  (() => {
+    const main = document.querySelector('main.main'); if (!main) return;
+    const norm = t => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ');
+    const SALTA = 'select,option,datalist,script,style,textarea,.no-buscar';
+    const texto = el => { if (el._tx !== undefined) return el._tx; let t = ''; const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT,
+      { acceptNode: n => n.parentElement && n.parentElement.closest(SALTA) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+      while (w.nextNode()) t += ' ' + w.currentNode.nodeValue;
+      el.querySelectorAll('input[type=text][value],input:not([type])[value]').forEach(i => { t += ' ' + i.value; });
+      return (el._tx = norm(t)); };
+    const filas = [...main.querySelectorAll('table tbody tr')].filter(tr => !tr.closest('form') || tr.querySelector('td'));
+    const tarjetas = [...main.querySelectorAll(':scope > .card, :scope > div > .card, :scope > section > .card')].filter(c => !c.querySelector('form[action*="seccion"]'));
+    const hayLista = filas.length >= 4 || tarjetas.length >= 3; if (!hayLista) return;
+    const caja = document.createElement('div'); caja.className = 'buscador no-print no-buscar';
+    caja.innerHTML = '<input class="input" type="search" placeholder="🔎 Buscar en esta página (ej. reja, Tiger, V-00045, 50.000)…" aria-label="Buscar"><small class="muted"></small>';
+    const ref = main.querySelector('.page-head') || main.firstElementChild; if (ref) ref.after(caja); else main.prepend(caja);
+    const inp = caja.querySelector('input'), info = caja.querySelector('small');
+    const titulo = c => { const h = c.querySelector('h2,h3'); return h ? texto(h) : ''; };
+    function filtrar() {
+      const pal = norm(inp.value).trim().split(' ').filter(Boolean);
+      const ok = el => pal.every(p => texto(el).includes(p));
+      let vis = 0;
+      filas.forEach(tr => { const c = tr.closest('.card'); const m = !pal.length || ok(tr) || (c && tarjetas.includes(c) && pal.every(p => titulo(c).includes(p)));
+        tr.style.display = m ? '' : 'none'; if (m && pal.length) vis++; });
+      tarjetas.forEach(c => { if (!pal.length) { c.style.display = ''; return; }
+        const rows = [...c.querySelectorAll('table tbody tr')];
+        const m = ok(c) && (!rows.length || rows.some(r => r.style.display !== 'none') || pal.every(p => titulo(c).includes(p)));
+        c.style.display = m ? '' : 'none'; if (m && !rows.length) vis++; });
+      info.textContent = pal.length ? (vis ? `${vis} resultado${vis === 1 ? '' : 's'} · busca solo en lo que está cargado en esta página (fechas y filtros de arriba)` : 'Sin resultados en esta página. Revisa las fechas o filtros de arriba.') : '';
+    }
+    let tm; inp.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(filtrar, 120); });
+    inp.addEventListener('keydown', e => { if (e.key === 'Escape') { inp.value = ''; filtrar(); } });
+  })();
+</script>{% endif %}
 {% block scripts %}{% endblock %}
 <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});</script>
 </body>

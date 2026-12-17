@@ -5,9 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{{ cfg.nombre }} · {{ cfg.eslogan or 'Repuestos para moto' }}{% endblock %}</title>
   <meta name="description" content="{{ cfg.nombre }}: {{ cfg.eslogan or 'repuestos para moto' }}. {{ cfg.tienda_mensaje or '' }}">
+  {% block og %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ cfg.nombre }}">
   <meta property="og:title" content="{{ cfg.nombre }}">
   <meta property="og:description" content="{{ cfg.eslogan or 'Repuestos para moto' }}">
   <meta property="og:image" content="{{ url_for('logo', v=cfg.logo_v, _external=True) if cfg.logo_v else url_for('static', filename='og-image.jpg', _external=True) }}">
+  {% endblock %}
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:ital,wght@0,600;0,700;1,700&family=Orbitron:wght@700;900&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=STATIC_V) }}">
@@ -35,10 +39,16 @@
 </main>
 <footer class="s-foot">
   <div class="s-wrap s-foot-g">
-    <div><b>{{ cfg.nombre }}</b><br>{{ cfg.direccion or '' }}{% if cfg.ciudad %}, {{ cfg.ciudad }}{% endif %}<br>{{ cfg.telefono or '' }}</div>
+    <div><b>{{ cfg.nombre }}</b><br>{{ cfg.direccion or '' }}{% if cfg.ciudad %}, {{ cfg.ciudad }}{% endif %}<br>{{ cfg.telefono or '' }}
+      <div class="s-foot-hor">{% for d, h in horario_tienda().filas %}<span>{{ d }}: {{ h }}</span>{% endfor %}</div></div>
     <div>{{ cfg.tienda_envio or '' }}</div>
-    <div>{% if cfg.whatsapp %}<a class="btn ok" href="https://wa.me/{{ '57' ~ cfg.whatsapp if cfg.whatsapp|length == 10 else cfg.whatsapp }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}</div>
+    <div class="s-redes">
+      {% if cfg.facebook_url %}<a href="{{ cfg.facebook_url }}" target="_blank" rel="noopener" aria-label="Facebook" title="Facebook"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M13.5 22v-8h2.7l.4-3.2h-3.1V8.8c0-.9.3-1.5 1.6-1.5h1.6V4.4c-.3 0-1.3-.1-2.4-.1-2.4 0-4 1.4-4 4.1v2.4H7.6V14h2.7v8h3.2z"/></svg></a>{% endif %}
+      {% if cfg.instagram_url %}<a href="{{ cfg.instagram_url }}" target="_blank" rel="noopener" aria-label="Instagram" title="Instagram"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor"/></svg></a>{% endif %}
+      {% if cfg.whatsapp %}<a class="btn ok" href="https://wa.me/{{ '57' ~ cfg.whatsapp if cfg.whatsapp|length == 10 else cfg.whatsapp }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}
+    </div>
   </div>
+  <div class="s-wrap">{% with clase_pagos='oscuro', pie_pagos=true %}{% include "_medios_pago.html" %}{% endwith %}</div>
 </footer>
 
 <!-- carrito -->
@@ -49,6 +59,7 @@
   <div class="s-drawer-f">
     <div class="sum-row big"><span>Total</span><span id="c-total">$ 0</span></div>
     <button class="btn lg" style="width:100%" id="ir-pedido" type="button">Hacer pedido</button>
+    {% with clase_pagos='mini' %}{% include "_medios_pago.html" %}{% endwith %}
     <p class="hint" style="text-align:center">Te confirmamos disponibilidad y forma de pago por WhatsApp.</p>
   </div>
 </aside>

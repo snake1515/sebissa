@@ -12,6 +12,7 @@
   </div>
   <div class="bf-res" id="bf-res" hidden></div>
 </div>
+{% if p.id and not (p.precio_detal or 0) > 0 %}<div class="flash warn" style="margin-bottom:14px">⚠ <b>Repuesto con costo y precio en cero.</b> Antes de venderlo debes ponerle el precio de compra y el de venta{% if current_user.puede('bodega') %} (<a href="{{ url_for('producto_form', pid=p.id) }}">editar</a>){% endif %}. Si lo vendes desde el POS, la app te pide el costo de compra y el precio de venta.</div>{% endif %}
 <div class="page-head"><div><h1>{{ p.nombre if p.id else 'Nuevo repuesto' }}</h1>{% if p.id %}<p>Stock {{ p.stock|cant }} · costo promedio {{ p.costo_promedio|pesos }} (cambian solo con compras, ventas y ajustes)</p>{% endif %}</div></div>
 <form method="post" enctype="multipart/form-data">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -42,6 +43,7 @@
           <div class="field"><label>Ubicación en bodega</label><input class="input" name="ubicacion" value="{{ v('ubicacion') }}" placeholder="ej. E3-C2"></div>
           <div class="field"><label>Unidad</label><select class="input" name="unidad">{% for u in unidades %}<option {{ 'selected' if v('unidad', 'unidad') == u }}>{{ u }}</option>{% endfor %}</select></div>
           <div class="field"><label>Stock mínimo</label><input class="input" name="stock_minimo" value="{{ v('stock_minimo', 0)|replace('.0', '') }}" inputmode="decimal"><div class="hint">Avisa para reponer.</div></div>
+          <div class="field"><label>Recordar al cliente en (días)</label><input class="input" name="recordar_dias" value="{{ v('recordar_dias') or '' }}" inputmode="numeric" placeholder="ej. 25 para aceite"><div class="hint">Al venderlo a alguien con celular, la app avisa en <a href="/recordatorios" target="_blank">Recordatorios</a> cuando toque volver a escribirle. Vacío = no recordar.</div></div>
         </div>
         <div class="field"><label>Descripción (se ve en la tienda)</label><textarea class="input" name="descripcion" rows="3">{{ v('descripcion') }}</textarea></div>
       </div>
@@ -49,7 +51,7 @@
         <h2 style="margin-bottom:4px">Precios</h2>
         <p class="muted" style="margin-top:0">{% if cfg.cobra_iva %}Con IVA incluido.{% else %}Precio final al cliente.{% endif %} {% if current_user.ve_costos and p.costo_promedio %}Costo promedio actual: <b>{{ p.costo_promedio|pesos }}</b>.{% endif %}</p>
         <div class="form-row c4">
-          <div class="field"><label>Detal *</label><input class="input precio" name="precio_detal" id="pd" value="{{ money('precio_detal') }}" inputmode="numeric" required></div>
+          <div class="field"><label>Detal</label><input class="input precio" name="precio_detal" id="pd" value="{{ money('precio_detal') }}" inputmode="numeric" placeholder="Sin precio"><div class="hint">¿No lo sabes? Déjalo vacío: entra a la bodega virtual sin precio.</div></div>
           <div class="field"><label>Por mayor</label><input class="input precio" name="precio_mayor" id="pm" value="{{ money('precio_mayor') }}" inputmode="numeric"></div>
           <div class="field"><label>Mecánico / taller</label><input class="input precio" name="precio_taller" id="pt" value="{{ money('precio_taller') }}" inputmode="numeric"></div>
           {% if cfg.cobra_iva %}<div class="field"><label>IVA %</label><input class="input" name="iva_pct" value="{{ v('iva_pct', cfg.iva_defecto)|replace('.0','') }}"></div>{% endif %}
@@ -67,6 +69,7 @@
           <div class="field" id="campo-gv" style="{{ '' if gt else 'display:none' }}"><label id="lbl-gv">{{ 'Pesos que se le ganan' if gt == 'valor' else 'Porcentaje' }}</label>
             <input class="input" name="ganancia_valor" id="gvalor" inputmode="numeric" value="{% if p.ganancia_valor is not none %}{{ '{:,.0f}'.format(p.ganancia_valor).replace(',', '.') if gt == 'valor' else (p.ganancia_valor|string).replace('.0','') }}{% endif %}"></div>
         </div>
+        <div class="hint" id="gan-real" style="margin-top:4px;font-size:14px"></div>
         <div class="note" id="sug" style="display:none"></div>
         {% endif %}
       </div>
@@ -79,6 +82,8 @@
         <input type="hidden" name="virtual_form" value="1">
         {% set vv = (f.get('volver_virtual') if f else (p.volver_virtual if p.id else p.virtual)) %}
         <label class="check" style="margin-top:8px"><input type="checkbox" name="volver_virtual" value="1" {{ 'checked' if vv }}> Volver a la bodega virtual cuando se venda la última unidad</label>
+        {% set es_serv = (f.get('servicio') if f else p.servicio) %}
+        <label class="check" style="margin-top:12px"><input type="checkbox" name="servicio" value="1" {{ 'checked' if es_serv }}> <b>Es un servicio</b> (mano de obra): no maneja inventario ni queda por surtir; el valor se escribe en cada venta</label>
         <div class="hint">Al comprarlo entra al inventario real; cuando se agote por ventas, vuelve solo a virtual con el último costo de compra y se sigue vendiendo sin tenerlo.</div>
         <div class="field" id="campo-cv" style="margin-top:10px;{{ '' if es_virtual else 'display:none' }}"><label>Costo virtual *</label><input class="input" name="costo_virtual" id="cv" value="{{ (f.get('costo_virtual') if f else ((p.costo_virtual|round|int) if p.costo_virtual else '')) or '' }}" inputmode="numeric"><div class="hint">Lo que te costaría comprarlo (precio del proveedor).</div></div>
       </div>
@@ -98,12 +103,20 @@
         <h2 style="margin-bottom:10px">Foto</h2>
         <img src="{{ url_for('img_producto', pid=p.id, v=p.imagen_v) if p.imagen_v else url_for('static', filename='sin-foto.svg') }}" id="prev" style="width:100%;aspect-ratio:1;object-fit:contain;border-radius:10px;border:1px solid var(--line);background:#fafaf8" alt="">
         <input class="input" type="file" name="foto" accept="image/*" style="margin-top:8px" onchange="if(this.files[0]) document.getElementById('prev').src = URL.createObjectURL(this.files[0])">
+        {% if p.imagen_lote == 'generica' %}<div class="hint" style="color:#8a6d00;margin-top:6px">⚠️ Esta foto es genérica (de referencia). Sube una foto real del repuesto.</div>{% endif %}
+        <input class="input" type="url" name="foto_url" placeholder="…o pega el enlace de una imagen (https://…)" style="margin-top:8px">
+        <label class="check" style="margin-top:8px"><input type="checkbox" name="foto_generica" value="1" {{ 'checked' if p.imagen_lote == 'generica' }}> Foto genérica (de referencia, no del producto real)</label>
         <div class="hint">Se reduce sola para que cargue rápido en la tienda.</div>
       </div>
       <div class="card">
         <h2 style="margin-bottom:10px">Publicación</h2>
         <label class="check"><input type="checkbox" name="en_tienda" value="1" {{ 'checked' if (f.get('en_tienda') if f else p.en_tienda) }}> Mostrar en la tienda online</label>
         <label class="check" style="margin-top:8px"><input type="checkbox" name="destacado" value="1" {{ 'checked' if (f.get('destacado') if f else p.destacado) }}> Destacado (primero en tienda y POS)</label>
+        <div style="margin-top:12px;padding:10px 12px;border-radius:10px;background:#fff3e0;border:1px solid #ffb74d">
+          <label class="check"><input type="checkbox" name="promo_compra" value="1" {{ 'checked' if (f.get('promo_compra') if f else p.promo_compra) }}> 🔥 Comprado en promoción — hay que moverlo</label>
+          <input class="input" name="promo_nota" maxlength="160" style="margin-top:6px" placeholder="Nota para el vendedor (opcional): ej. ofrécela a quien pida 275-18" value="{{ (f.get('promo_nota') if f else p.promo_nota) or '' }}">
+          <div class="hint">El cajero y el vendedor ven un aviso al buscarlo en el POS y en la preventa. Solo sale mientras haya unidades físicas. Los clientes de la tienda no lo ven.</div>
+        </div>
         {% if p.id %}<label class="check" style="margin-top:8px"><input type="checkbox" name="activo" value="1" {{ 'checked' if p.activo }}> Activo</label>{% endif %}
       </div>
       <div class="actions">
@@ -164,6 +177,41 @@
     g.value = ''; sugerir();
   });
   if (document.getElementById('gtipo')?.value === 'valor') document.getElementById('gvalor').setAttribute('data-pesos', '');
+
+  // Precio detal escrito a mano → la ganancia se ajusta sola a ese precio
+  function costoBase() {
+    const virt = document.getElementById('chk-virtual')?.checked;
+    return (virt ? num(document.getElementById('cv')?.value) : num(document.getElementById('ci')?.value)) || costoActual;
+  }
+  function ivaPct() { return parseFloat(String(document.querySelector('[name=iva_pct]')?.value || '0').replace(',', '.')) || 0; }
+  function ganDesdeDetal(forzar) {
+    const c = costoBase(), d = num(document.getElementById('pd')?.value), info = document.getElementById('gan-real');
+    if (!c || !d) { if (info) info.textContent = ''; return; }
+    const base = d / (1 + ivaPct() / 100), pesos = Math.round(base - c), pc = Math.floor((base / c - 1) * 1000) / 10;
+    if (info) info.innerHTML = `Ganancia con este precio: <b>${COP(pesos)}</b> · <b>${String(pc).replace('.', ',')} %</b> sobre el costo${pesos < 0 ? ' <span class="neg">(¡pierdes!)</span>' : ''}`;
+    if (!forzar) return;
+    const t = document.getElementById('gtipo'), g = document.getElementById('gvalor');
+    if (!t || !g) return;
+    if (t.value === 'valor') { g.value = pesos > 0 ? pesos.toLocaleString('es-CO') : ''; }
+    else {
+      t.value = 'pct';
+      document.getElementById('campo-gv').style.display = '';
+      document.getElementById('lbl-gv').textContent = 'Porcentaje';
+      g.removeAttribute('data-pesos');
+      g.value = String(pc).replace('.', ',');
+    }
+    sugerir();
+  }
+  document.getElementById('pd')?.addEventListener('input', () => ganDesdeDetal(true));
+  // Al abrir: si el precio detal no sale de la regla guardada, mostrar la ganancia real de ese precio
+  (function () {
+    const c = costoBase(), d = num(document.getElementById('pd')?.value), gt = document.getElementById('gtipo')?.value || '';
+    const gv = num(document.getElementById('gvalor')?.value);
+    if (!c || !d) return;
+    const base = d / (1 + ivaPct() / 100);
+    let regla = gt === 'valor' && gv > 0 ? c + gv : c * (1 + ((gt === 'pct' && gv > 0) ? parseFloat(String(document.getElementById('gvalor').value).replace(',', '.')) : M.pd) / 100);
+    ganDesdeDetal(Math.abs(regla - base) > (base < 20000 ? 100 : 500));
+  })();
   sugerir();
 </script>
 {% endif %}

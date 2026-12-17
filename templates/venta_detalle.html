@@ -12,11 +12,12 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
 {% endblock %}
 {% block content %}
 <div class="page-head">
-  <div><h1>Venta {{ v.folio }}</h1>
+  <div><h1>Venta {{ v.folio }}{% if v.arrastre %} <span class="badge virtual" style="font-size:.9rem;vertical-align:middle">Venta de arrastre</span>{% endif %}</h1>
     <p>{{ v.fecha|fh }} · {{ v.usuario.nombre if v.usuario else '' }} · caja #{{ v.turno.numero if v.turno else '' }}
       {% if v.origen in ('tienda', 'preventa') and v.pedido_id %}· <a href="{{ url_for('pedido_detalle', pid=v.pedido_id) }}">{{ 'pedido de preventa' if v.origen == 'preventa' else 'pedido web' }}</a>{% endif %}</p></div>
   <div class="actions">
     <a class="btn dark" href="{{ url_for('venta_ticket', vid=v.id) }}" onclick="if (!event.ctrlKey) { event.preventDefault(); imprimirEnIframe(this.href); }">🖨 Imprimir ticket</a>
+    {% if v.contraentrega %}<a class="btn dark" href="{{ url_for('venta_guia', vid=v.id) }}" target="_blank">📦 Guía {{ v.guia_folio }}</a>{% endif %}
     {% if v.anulada %}<a class="btn dark" href="{{ url_for('venta_anulacion_ticket', vid=v.id) }}" onclick="if (!event.ctrlKey) { event.preventDefault(); imprimirEnIframe(this.href); }">🖨 Comprobante de anulación {{ v.folio_anulacion }}</a>{% endif %}
     <a class="btn sec" href="{{ wa }}" target="_blank">Enviar por WhatsApp</a>
   </div>
@@ -28,14 +29,17 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
       <div class="table-wrap"><table>
         <thead><tr><th>Repuesto</th><th class="num">Cant.</th><th class="num">Precio</th><th class="num">Total</th>{% if current_user.ve_costos %}<th class="num">Costo u.</th>{% endif %}<th class="num">Devuelto</th></tr></thead>
         <tbody>{% for it in v.items %}<tr>
-          <td><a href="{{ url_for('producto_detalle', pid=it.producto_id) }}">{{ it.nombre }}</a><br><small class="mono">{{ it.codigo }}</small>{% if it.por_surtir > 0 %} <span class="badge virtual">Virtual · {{ it.por_surtir|cant }} por surtir</span>{% endif %}</td>
+          <td><a href="{{ url_for('producto_detalle', pid=it.producto_id) }}">{{ it.nombre }}</a><br><small class="mono">{{ it.codigo }}</small>{% if it.credito %} <span class="badge warn">a crédito</span>{% endif %}{% if it.arrastre %} <span class="badge virtual">Arrastre</span>{% if it.producto.donde_comprar %} <small class="muted">· comprado en {{ it.producto.donde_comprar }}</small>{% endif %}{% elif it.por_surtir > 0 %} <span class="badge virtual">Virtual · {{ it.por_surtir|cant }} por surtir</span>{% endif %}</td>
           <td class="num">{{ it.cantidad|cant }}</td><td class="num">{{ it.precio|pesos }}</td><td class="num">{{ it.total|pesos }}</td>
           {% if current_user.ve_costos %}<td class="num">{{ it.costo_unitario|pesos }}</td>{% endif %}
           <td class="num">{{ it.devuelto|cant if it.devuelto else '' }}</td></tr>{% endfor %}</tbody>
       </table></div>
       <div style="max-width:360px;margin-left:auto;margin-top:10px">
         {% if v.descuento %}<div class="sum-row"><span>Subtotal</span><b>{{ v.bruto|pesos }}</b></div><div class="sum-row"><span>Descuento</span><b>-{{ v.descuento|pesos }}</b></div>{% endif %}
+        {% if v.desc_extra %}<div class="hint" style="text-align:right">Incluye descuento posterior de {{ v.desc_extra|pesos }}: {{ v.desc_extra_motivo }}</div>{% endif %}
         <div class="sum-row big"><span>Total</span><span>{{ v.total|pesos }}</span></div>
+        {% if v.mano_obra %}<div class="sum-row"><span>🔧 Mano de obra mecánico <small class="muted">(no es venta · <a href="{{ url_for('mecanico') }}">por pagar al mecánico</a>)</small></span><b>{{ v.mano_obra|pesos }}</b></div>
+        <div class="sum-row"><span>Total cobrado al cliente</span><b>{{ (v.total + v.mano_obra)|pesos }}</b></div>{% endif %}
         {% if v.iva %}<div class="sum-row"><span>IVA incluido</span><b>{{ v.iva|pesos }}</b></div>{% endif %}
         {% if v.devuelto %}<div class="sum-row"><span>Devoluciones</span><b class="neg">-{{ v.devuelto|pesos }}</b></div>{% endif %}
         <div class="sum-row"><span>Pagado</span><b>{{ v.pagado|pesos }}</b></div>
@@ -43,15 +47,65 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
         {% if v.saldo %}<div class="sum-row"><span>Saldo</span><b class="neg">{{ v.saldo|pesos }}</b></div>{% endif %}
         {% if current_user.ve_costos and not v.anulada %}<div class="sum-row"><span>Utilidad</span><b class="pos">{{ v.ganancia|pesos }}</b></div>{% endif %}
       </div>
-      {% if v.nota %}<p class="note">{{ v.nota }}</p>{% endif %}
+      {% for c in notas.compras %}
+      <p class="note" style="border-left-color:#2563eb;background:#eef4ff">🛒 <b>Lo que se le pagó al proveedor</b> (compra afuera para esta venta):
+        <a href="{{ url_for('compra_detalle', cid=c.id) }}">C-{{ '%05d'|format(c.numero) }}</a> a {{ c.proveedor.nombre if c.proveedor else 'proveedor' }} por {{ c.total|pesos }} —
+        {% if c.anulada %}anulada{% elif (c.pagado or 0) >= (c.total or 0) - 0.5 %}<b>pagada</b>{% elif (c.pagado or 0) > 0.5 %}<b>a crédito</b>, pagado {{ c.pagado|pesos }}, se le debe {{ c.saldo|pesos }}{% else %}<b>a crédito con el proveedor</b>, se le debe {{ c.saldo|pesos }}{% endif %}
+        {% for pg in c.pagos %}<br><small>· {{ pg.fecha|fh }} — <b>{{ pg.concepto or (pg.medio.nombre if pg.medio else '') }}</b> {{ pg.valor|pesos }}
+          <span class="muted">({{ {'caja': 'de la caja del día', 'mayor': 'de la caja mayor', 'ninguna': 'sin descontar de ninguna caja'}.get(pg._fuente, 'por fuera de las cajas') }})</span></small>
+          {% if current_user.puede('admin') and not c.anulada %}
+          <form method="post" action="{{ url_for('compra_pago_medio', pid=pg.id) }}" style="display:inline-flex;gap:4px;margin-left:6px;vertical-align:middle"
+                data-confirm="¿Cambiar cómo se le pagó al PROVEEDOR? (no toca lo que pagó el cliente)">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="volver" value="{{ url_for('venta_detalle', vid=v.id) }}">
+            <select class="input" name="medio_id" style="width:auto;padding:2px 6px;font-size:.8rem"><option value="credito">🧾 A crédito con el proveedor</option>{% for m in medios %}{% if m.id != pg.medio_id %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endif %}{% endfor %}</select>
+            <button class="btn sm sec" style="padding:2px 8px">Cambiar</button></form>{% endif %}{% endfor %}
+        <br><small class="muted">Esto es aparte de lo que pagó el cliente (abajo, en «Lo que pagó el cliente»).</small></p>
+      {% if not c.anulada and current_user.puede('bodega') %}
+      <details class="reverso" style="margin:-4px 0 10px"><summary class="btn ghost sm">✏️ Cambiar proveedor de esta compra</summary>
+        <form method="post" action="{{ url_for('compra_cambiar_proveedor', cid=c.id) }}" style="margin-top:6px">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="volver" value="{{ url_for('venta_detalle', vid=v.id) }}">
+          <div class="form-row" style="grid-template-columns:1fr 1fr">
+            <select class="input" name="proveedor_id"><option value="">— Elige el proveedor —</option>{% for pv in proveedores %}<option value="{{ pv.id }}" {{ 'selected' if pv.id == c.proveedor_id }}>{{ pv.nombre }}</option>{% endfor %}</select>
+            <input class="input" name="nuevo_nombre" placeholder="…o escribe uno nuevo">
+          </div>
+          <div class="hint">Cambia el proveedor en la compra, en sus pagos y en el «comprado en» de los repuestos. No cambia valores ni inventario.</div>
+          <button class="btn sm" style="margin-top:6px">Guardar proveedor</button>
+        </form></details>{% endif %}
+      {% endfor %}
+      {% for m in notas.credito %}
+      <p class="note">💳 <b>Esta venta pasó a crédito</b> (se había registrado como pagada) — motivo: {{ m }}</p>
+      {% endfor %}
+      {% if notas.otras %}<p class="note" style="border-left-color:#888;background:#f6f4ee">📝 {{ notas.otras|join(' · ') }}</p>{% endif %}
     </div>
 
+    {% if v.cambio and v.cambio > 0 %}
+    {% set rec = v.pagos|selectattr('recibido')|sum(attribute='recibido') %}
+    <p class="note" style="{{ 'border-left-color:#178a4c;background:#eefaf2' if v.devuelta_ok and v.devuelta_entregada is none else 'border-left-color:#c98a00;background:#fff7e0' }}">
+      💵 Efectivo recibido {{ rec|pesos }} · devuelta {{ v.cambio|pesos }} —
+      {% if v.devuelta_ok and v.devuelta_entregada is none %}✔ entregada, confirmó {{ v.devuelta_por.nombre if v.devuelta_por else '' }} {{ v.devuelta_fecha|fh if v.devuelta_fecha else '' }}
+      {% elif v.devuelta_ok %}⚠ {{ v.devuelta_por.nombre if v.devuelta_por else '' }} dice que entregó <b>{{ v.devuelta_entregada|pesos }}</b>{% if v.devuelta_nota %} ({{ v.devuelta_nota }}){% endif %}
+      {% else %}⚠ sin confirmar que se entregó{% endif %}</p>
+    {% endif %}
     <div class="card">
-      <h2 style="margin-bottom:8px">Pagos y abonos</h2>
+      <h2 style="margin-bottom:8px">{{ 'Lo que pagó el cliente' if notas.compras else 'Pagos y abonos' }}</h2>
       <div class="table-wrap"><table>
-        <thead><tr><th>Fecha</th><th>Tipo</th><th>Medio</th><th>Referencia</th><th class="num">Valor</th></tr></thead>
-        <tbody>{% for pg in v.pagos %}<tr class="{{ 'anulada' if pg.anulado }}"><td>{{ pg.fecha|fh }}</td><td>{{ pg.tipo|capitalize }}</td><td>{{ pg.medio.nombre }}</td><td>{{ pg.referencia or '' }}</td><td class="num">{{ pg.valor|pesos }}</td></tr>
-        {% else %}<tr><td colspan="5" class="empty">Sin pagos (venta a crédito).</td></tr>{% endfor %}</tbody>
+        <thead><tr><th>Fecha</th><th>Tipo</th><th>Medio</th><th>Referencia</th><th class="num">Valor</th><th></th></tr></thead>
+        <tbody>{% for pg in v.pagos %}<tr class="{{ 'anulada' if pg.anulado }}"><td>{{ pg.fecha|fh }}</td><td>{{ pg.tipo|capitalize }}{% if pg.anulado %} <span class="badge err">reversado</span>{% endif %}</td><td>{{ pg.medio.nombre }}</td><td>{{ pg.referencia or '' }}{% if adj_abonos.get(pg.id) %} <a href="{{ url_for('adjunto_ver', aid=adj_abonos[pg.id]) }}" target="_blank" title="Ver comprobante">📎</a>{% endif %}</td><td class="num">{{ pg.valor|pesos }}</td>
+          <td>{% if pg.tipo == 'abono' and not pg.anulado and not v.anulada %}
+            <details class="reverso"><summary class="btn ghost sm">Reversar</summary>
+              <form method="post" action="{{ url_for('venta_abono_reversar', vid=v.id, pid=pg.id) }}" data-confirm="¿Reversar el abono de {{ pg.valor|pesos }}? El dinero sale de la caja y el cliente vuelve a deberlo." style="display:flex;gap:6px;margin-top:6px">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input class="input" name="motivo" required minlength="3" placeholder="Motivo (ej. abono duplicado)" style="min-width:200px">
+                <button class="btn danger sm">Reversar abono</button>
+              </form></details>{% endif %}
+            {% if not pg.anulado and not v.anulada and pg.mov_caja_id %}
+            <details class="reverso"><summary class="btn ghost sm">✏️ Editar medio</summary>
+              <form method="post" action="{{ url_for('venta_pago_medio', vid=v.id, pid=pg.id) }}" data-confirm="¿Cambiar el medio de este pago de {{ pg.valor|pesos }}?" style="display:flex;gap:6px;margin-top:6px">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <select class="input" name="medio_id" style="width:auto">{% for m in medios %}<option value="{{ m.id }}" {{ 'selected' if m.id == pg.medio_id }}>{{ m.nombre }}</option>{% endfor %}</select>
+                <button class="btn sm">Guardar</button>
+              </form></details>{% endif %}</td></tr>
+        {% else %}<tr><td colspan="6" class="empty">Sin pagos (venta a crédito).</td></tr>{% endfor %}</tbody>
       </table></div>
     </div>
 
@@ -59,8 +113,25 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
     <div class="card">
       <h2 style="margin-bottom:8px">Devoluciones</h2>
       {% for d, det in devs %}
-      <p><b>{{ d.fecha|fh }}</b> · {{ d.valor|pesos }}{% if d.reembolso %} · reembolso {{ d.reembolso|pesos }} en {{ d.medio.nombre }}{% endif %} · <i>{{ d.motivo }}</i><br>
-      <small>{% for l in det %}{{ l.cantidad|cant }} × {{ l.nombre }}{{ ', ' if not loop.last }}{% endfor %}</small></p>
+      <p><b>{{ d.fecha|fh }}</b> · {{ d.valor|pesos }}{% if d.reembolso %} · reembolso {% for m, val, may in d.reembolsos %}{{ val|pesos }} en {{ m.nombre }}{% if may %} (caja mayor){% endif %}{{ ' + ' if not loop.last }}{% endfor %}{% endif %} · <i>{{ d.motivo }}</i><br>
+      <small>{% for l in det %}{{ l.cantidad|cant }} × {{ l.nombre }}{{ ', ' if not loop.last }}{% endfor %}</small>
+      {% if not v.anulada and d.valor - d.reembolso > 0.5 and v.pagado > 0 %}
+      <br><small class="muted">{{ (d.valor - d.reembolso)|pesos }} se descontaron de lo que debe.</small>
+      <details style="margin-top:4px"><summary class="muted" style="cursor:pointer">¿Se le entregó el dinero? Corregir</summary>
+        <form method="post" action="{{ url_for('venta_devolucion_dinero', vid=v.id, did=d.id) }}" style="margin-top:6px"
+              data-confirm="¿Registrar que se le entregó el dinero? Sale de la caja y la deuda del cliente vuelve a subir.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <select class="input" name="medio_id" style="width:auto">{% for m in medios %}<option value="{{ m.id }}" {{ 'selected' if d.medio_id == m.id }}>{{ m.nombre }}</option>{% endfor %}</select>
+            <select class="input" name="desde" style="width:auto"><option value="caja">De la caja del día</option><option value="mayor">De la caja mayor</option></select>
+            <input class="input" name="valor" value="{{ (d.valor - d.reembolso)|round|int }}" style="width:110px;text-align:right" inputmode="numeric">
+            {% if pagos_medio and (pagos_medio|list|rejectattr('es_efectivo')|list) %}<label class="check" style="width:100%"><input type="checkbox" name="confirmar_efectivo" value="1"> Le entregué efectivo del cajón aunque pagó por otro medio</label>{% endif %}
+            <button class="btn sec">Corregir</button>
+          </div>
+          {% if not turno %}<p class="hint">No hay caja abierta: elige «De la caja mayor».</p>{% endif %}
+        </form>
+      </details>
+      {% endif %}</p>
       {% endfor %}
     </div>
     {% endif %}
@@ -92,7 +163,7 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
             <button class="btn sec sm">Guardar</button>
           </form>
         {% endif %}
-        {% if current_user.puede('admin') %}
+        {% if current_user.corrige %}
         <details style="margin-top:8px"><summary class="muted">Corregir</summary>
           <form method="post" action="{{ url_for('venta_factura_dian', vid=v.id) }}" style="margin-top:8px">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -105,8 +176,18 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
         {% endif %}
       {% elif v.anulada %}
         <p class="muted" style="margin:0">Venta anulada: no se factura.</p>
+      {% elif cfg.fe_modo != 'todas' and not v.fe_pide %}
+        <p class="muted" style="margin:0 0 8px">Esta venta va con recibo de caja. Si el cliente pide <b>factura electrónica</b>, márcala:</p>
+        <form method="post" action="{{ url_for('venta_pide_factura', vid=v.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="form-row">
+            <div class="field"><label>Cédula o NIT del cliente</label><input class="input mono" name="documento" value="{{ v.cliente_doc or (v.cliente.documento if v.cliente else '') or '' }}" required></div>
+            <div class="field"><label>Correo <small class="muted">(opcional, para enviarle la factura)</small></label><input class="input" type="email" name="email" value="{{ v.cliente.email if v.cliente and v.cliente.email else '' }}" {{ 'disabled placeholder="Elige un cliente registrado para guardar el correo"' if not v.cliente }}></div>
+          </div>
+          <button class="btn sm">🧾 El cliente pide factura electrónica</button>
+        </form>
       {% else %}
-        <p style="margin:0 0 8px"><span class="badge warn">Pendiente por facturar</span></p>
+        <p style="margin:0 0 8px"><span class="badge warn">Pendiente por facturar</span>{% if cfg.fe_modo != 'todas' %} <small class="muted">· el cliente pidió factura</small>{% endif %}</p>
         <ol class="muted" style="padding-left:18px;margin:0 0 10px">
           <li>Abre el facturador y crea la factura con estos datos (toca un dato para copiarlo).</li>
           <li>Cuando la DIAN la apruebe, escribe abajo el número y el CUFE.</li>
@@ -139,8 +220,32 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
           <div class="field"><label>CUFE <small class="muted">(opcional, recomendado)</small></label><input class="input mono" name="fe_cufe" placeholder="Pega el CUFE completo"></div>
           <button class="btn ok">✔ Marcar como facturada</button>
         </form>
+        {% if cfg.fe_modo != 'todas' %}
+        <form method="post" action="{{ url_for('venta_pide_factura', vid=v.id) }}" style="margin-top:8px">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="accion" value="quitar">
+          <button class="btn ghost sm">Ya no la pide: quitar de pendientes</button>
+        </form>
+        {% endif %}
       {% endif %}
     </div>
+    {% endif %}
+
+    {% if clientes %}
+    <details class="card">
+      <summary style="cursor:pointer"><b>¿El CLIENTE quedó debiendo? (era a crédito)</b> <small class="muted">— si se registró como pagada por error{% if notas.compras %}. Ojo: esto es lo del cliente; lo del proveedor se cambia arriba, en el recuadro azul{% endif %}</small></summary>
+      <form method="post" action="{{ url_for('venta_a_credito', vid=v.id) }}" style="margin-top:10px"
+            data-confirm="¿Pasar {{ v.folio }} a crédito? El dinero sale de la caja y el cliente queda debiendo el total.">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="field"><label>Cliente que queda debiendo</label>
+          <select class="input" name="cliente_id" required><option value="">Elige el cliente…</option>
+            {% for c in clientes %}<option value="{{ c.id }}" {{ 'selected' if v.cliente_id == c.id }}>{{ c.nombre }}{% if c.documento %} · {{ c.documento }}{% endif %}</option>{% endfor %}</select>
+          <div class="hint">Si no está, créalo primero en <a href="{{ url_for('cliente_form') }}" target="_blank">Clientes</a> y recarga esta página.</div></div>
+        <div class="field"><label>Motivo</label><input class="input" name="motivo" required minlength="3" placeholder="Ej. era fiado, se marcó efectivo por error"></div>
+        {% if not turno %}<p class="flash warn">Abre la caja para hacer la corrección.</p>{% endif %}
+        <button class="btn danger sm">Pasar a crédito</button>
+        <p class="hint" style="margin-top:6px">El pago se quita de la caja (si era efectivo, sácalo del cajón) y la venta queda en Cartera para recibir abonos.</p>
+      </form>
+    </details>
     {% endif %}
 
     {% if v.saldo and not v.anulada %}
@@ -148,11 +253,87 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <h2 style="margin-bottom:10px">Registrar abono</h2>
       {% if not turno %}<p class="flash warn">Abre la caja para recibir abonos.</p>{% endif %}
-      <div class="field"><label>Valor</label><input class="input" name="valor" value="{{ v.saldo|round|int }}" inputmode="numeric" required></div>
+      <div class="field"><label>Valor <small class="muted" style="font-weight:400">— debe {{ v.saldo|pesos }}</small></label>
+        <div style="display:flex;gap:6px"><input class="input" name="valor" id="abono-valor" inputmode="numeric" required placeholder="Ej. 43.000">
+        <button type="button" class="btn ghost sm" onclick="const i=document.getElementById('abono-valor');i.value='{{ v.saldo|round|int }}';i.dispatchEvent(new Event('input'));i.focus()">Todo</button></div></div>
       <div class="field"><label>Medio</label><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
       <div class="field"><input class="input" name="referencia" placeholder="Nº transferencia (opcional)"></div>
       <button class="btn ok" {{ 'disabled' if not turno }}>Registrar abono</button>
     </form>
+    {% endif %}
+
+    {% if not v.anulada and v.estado == 'credito' and v.saldo > 0 and not v.fe_numero %}
+    <details class="card" id="descuento">
+      <summary>Aplicar descuento</summary>
+      <form method="post" action="{{ url_for('venta_descuento', vid=v.id) }}" style="margin-top:10px"
+            data-confirm="¿Aplicar el descuento? Baja el total de la venta y lo que debe el cliente.">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="field"><label>Valor del descuento</label><input class="input" name="valor" data-pesos inputmode="numeric" required placeholder="Ej. 5.000"></div>
+        <div class="field"><input class="input" name="motivo" required placeholder="Motivo (ej. precio acordado $295.000)"></div>
+        <div class="hint">Solo para ventas a crédito o contraentrega. Debe {{ v.saldo|pesos }}.</div>
+        <button class="btn sec sm" style="margin-top:6px">Aplicar descuento</button>
+      </form>
+    </details>
+    {% endif %}
+
+    {% if not v.anulada %}
+    {% set cli_tel = v.cliente_tel or (v.cliente.telefono if v.cliente else '') %}
+    <details class="card" id="envio" {{ 'open' if v.contraentrega }}>
+      <summary>📦 Envío contraentrega{% if v.contraentrega %} · guía {{ v.guia_folio }}{% else %} (generar guía){% endif %}</summary>
+      {% if v.contraentrega %}
+      {% if v.ce_rechazada %}
+      <p class="note" style="margin:10px 0 6px;border-left-color:#c0392b;background:#fdecea">↩ <b>El cliente no recibió</b> ({{ v.ce_rechazo_fecha|fh }}): {{ v.ce_rechazo_motivo }}.
+        La mercancía volvió al inventario. Flete a cargo de {{ cfg.nombre or "el almacén" }}: {{ v.ce_flete|pesos if v.ce_flete else 'por definir (en Por aprobar)' }}.</p>
+      {% else %}
+      <p style="margin:10px 0 6px">La transportadora le cobra <b>{{ v.saldo|pesos }}</b>{{ ' + envío' if v.envio_mas_envio }} a {{ v.cliente_nombre }} en <b>{{ v.envio_ciudad }}</b>. Cuando pague, regístralo como abono.</p>
+      {% endif %}
+      <div class="actions" style="margin-bottom:8px">
+        <a class="btn sm dark" href="{{ url_for('venta_guia', vid=v.id) }}" target="_blank">🧾 Guía en tirilla</a>
+        <a class="btn sm dark" href="{{ url_for('venta_guia', vid=v.id, formato='hoja') }}" target="_blank">📄 Guía en hoja carta</a>
+      </div>
+      {% endif %}
+      <form method="post" action="{{ url_for('venta_envio', vid=v.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="field"><label>Nombre del destinatario</label><input class="input" name="nombre" required value="{{ v.cliente_nombre or (v.cliente.nombre if v.cliente else '') }}"></div>
+        <div class="form-row">
+          <div class="field"><label>Teléfono</label><input class="input" name="telefono" required value="{{ cli_tel or '' }}"></div>
+          <div class="field"><label>CC / NIT</label><input class="input" name="documento" value="{{ v.cliente_doc or (v.cliente.documento if v.cliente and v.cliente.documento else '') }}"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>Ciudad destino</label><input class="input" name="ciudad" required value="{{ v.envio_ciudad or (v.cliente.ciudad if v.cliente and v.cliente.ciudad else '') }}" placeholder="Ej. Lebrija, Santander"></div>
+          <div class="field"><label>Transportadora</label><input class="input" name="transportadora" value="{{ v.guia_transportadora or cfg.guia_transportadora or '' }}"></div>
+        </div>
+        <div class="field"><label>Dirección de entrega</label><input class="input" name="direccion" required value="{{ v.envio_direccion or (v.cliente.direccion if v.cliente and v.cliente.direccion else '') }}" placeholder="Dirección u «Oficina»"></div>
+        <div class="form-row">
+          <div class="field"><label>Nota</label><input class="input" name="nota" value="{{ v.envio_nota or '' }}"></div>
+          <div class="field"><label>Nº guía de la transportadora</label><input class="input" name="guia_externa" value="{{ v.guia_externa or '' }}" placeholder="Opcional"></div>
+        </div>
+        <label class="check"><input type="checkbox" name="mas_envio" value="1" {{ 'checked' if v.envio_mas_envio is not false }}> El cliente paga también el envío («más envío»)</label>
+        <div class="actions" style="margin-top:8px"><button class="btn sm">{{ 'Guardar cambios' if v.contraentrega else 'Generar guía' }}</button>
+          {% if v.contraentrega %}<button class="btn sm ghost" name="quitar" value="1" formnovalidate>Quitar contraentrega</button>{% endif %}</div>
+      </form>
+      {% if v.contraentrega and not v.ce_rechazada and not v.anulada and current_user.puede('admin') %}
+      <details style="margin-top:12px;border-top:1px solid var(--line,#ddd);padding-top:10px"><summary style="cursor:pointer"><b>↩ El cliente no recibió el envío</b></summary>
+        {% if v.pagado > 0.5 %}<p class="muted">El cliente ya pagó {{ v.pagado|pesos }}: usa la devolución normal.</p>{% else %}
+        <form method="post" action="{{ url_for('venta_ce_no_recibida', vid=v.id) }}" style="margin-top:8px"
+              data-confirm="¿El cliente no recibió? Los repuestos vuelven al inventario, la deuda de {{ v.saldo|pesos }} queda en cero y el flete lo asume el almacén.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="field"><label>¿Por qué no lo recibió?</label><input class="input" name="motivo" required placeholder="Ej. no contestó, ya no lo necesitaba, dirección errada"></div>
+          <div class="form-row c3">
+            <div class="field"><label>Flete que cobra la transportadora</label><input class="input" name="flete" data-pesos inputmode="numeric" placeholder="Ida + devuelta">
+              <div class="hint">Varía por ciudad y peso. Si aún no lo sabes, déjalo en blanco.</div></div>
+            <div class="field"><label>¿Cómo se paga?</label><select class="input" name="pago">
+              <option value="pendiente">Queda por aprobar (se paga después)</option>
+              <option value="mayor">Ya se pagó de la caja mayor</option>
+              <option value="caja">Ya se pagó de la caja del día</option>
+              <option value="sin_costo">No cobraron flete</option></select></div>
+            <div class="field"><label>Medio</label><select class="input" name="medio_id"><option value="">—</option>{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select></div>
+          </div>
+          <button class="btn sec">Registrar que no lo recibió</button>
+        </form>{% endif %}
+      </details>
+      {% endif %}
+    </details>
     {% endif %}
 
     {% if not v.anulada and v.items|sum(attribute='cantidad') > v.items|sum(attribute='devuelto') %}
@@ -164,11 +345,33 @@ document.querySelectorAll('[data-confirm-btn]').forEach(b => b.addEventListener(
         <div class="sum-row" style="align-items:center"><span>{{ it.nombre }}<br><small class="muted">máx. {{ (it.cantidad - it.devuelto)|cant }} · {{ it.neto_unitario|pesos }} c/u</small></span>
           <input class="input" name="dev_{{ it.id }}" placeholder="0" style="width:70px;text-align:right" inputmode="decimal"></div>
         {% endfor %}
-        <div class="field" style="margin-top:8px"><label>Devolver el dinero en</label><select class="input" name="medio_id">{% for m in medios %}<option value="{{ m.id }}">{{ m.nombre }}</option>{% endfor %}</select>
-          <div class="hint">Si la venta tiene saldo a crédito, primero se descuenta de lo que debe.</div></div>
+        {% set m_pago = (pagos_medio|list|first) if pagos_medio else none %}
+        {% if pagos_medio %}<p class="note" style="margin:8px 0 0">💳 El cliente pagó: {% for m, val in pagos_medio.items() %}<b>{{ m.nombre }} {{ val|pesos }}</b>{{ ' · ' if not loop.last }}{% endfor %}.
+          Devuélvele por el mismo medio.</p>{% endif %}
+        <div class="field" style="margin-top:8px"><label>Devolver el dinero en</label><select class="input dev-medio" name="medio_id">{% set varios = pagos_medio|length > 1 %}
+          {% if pagos_medio %}<option value="como_pago" data-ef="x" {{ 'selected' if varios }}>Como pagó el cliente ({% for m, val in pagos_medio.items() %}{{ m.nombre }}{{ ' + ' if not loop.last }}{% endfor %})</option>{% endif %}
+          {% for m in medios %}<option value="{{ m.id }}" data-ef="{{ 1 if m.es_efectivo else 0 }}" {{ 'selected' if not varios and m_pago and m.id == m_pago.id }}>{{ m.nombre }}</option>{% endfor %}</select>
+          <div class="field" style="margin-top:6px"><label>Sale de</label><select class="input dev-desde" name="desde"><option value="caja">Caja del día</option><option value="mayor" {{ 'selected' if m_pago and not m_pago.es_efectivo }}>Caja mayor</option></select></div>
+          {% if pagos_medio and (pagos_medio|list|rejectattr('es_efectivo')|list) %}
+          <label class="check dev-conf" style="margin-top:6px;display:flex;gap:6px;align-items:flex-start"><input type="checkbox" name="confirmar_efectivo" value="1"> <span>Confirmo que le entrego <b>efectivo del cajón</b> aunque pagó por otro medio (en efectivo pagó {{ ef_devolvible|pesos }})</span></label>{% endif %}
+          {% if v.saldo > 0 and v.pagado > 0 %}
+          {% set marcados = v.items|selectattr('credito')|list %}
+          <div style="margin-top:8px">
+            {% if marcados %}
+            <label style="display:block"><input type="radio" name="modo" value="auto" checked> Según lo que devuelve: lo marcado <b>a crédito</b> baja la deuda y lo pagado se le devuelve en dinero</label>
+            {% endif %}
+            <label style="display:block"><input type="radio" name="modo" value="dinero" {{ 'required' if not marcados }}> Lo devuelto estaba pagado: entregarle el dinero (lo que debe sigue igual)</label>
+            <label style="display:block"><input type="radio" name="modo" value="saldo"> Lo devuelto estaba a crédito: descontar de lo que debe ({{ v.saldo|pesos }}), no sale dinero</label>
+          </div>
+          {% else %}<div class="hint">Si la venta tiene saldo a crédito, primero se descuenta de lo que debe.</div>{% endif %}</div>
         <div class="field"><input class="input" name="motivo" placeholder="Motivo (ej. no le sirvió a la moto)" required></div>
-        <button class="btn sec" {{ 'disabled' if not turno }}>Registrar devolución</button>
-        {% if not turno %}<p class="hint">Abre la caja para registrar devoluciones.</p>{% endif %}
+        <button class="btn sec">Registrar devolución</button>
+        <script>(() => { const f = document.currentScript.closest('form'), m = f.querySelector('.dev-medio'), d = f.querySelector('.dev-desde');
+          const conf = f.querySelector('.dev-conf');
+          const ver = () => { const ef = m.selectedOptions[0].dataset.ef; d.closest('.field').style.display = ef === 'x' ? 'none' : ''; if (ef !== 'x') d.value = ef === '1' ? 'caja' : 'mayor';
+            if (conf) conf.style.display = ef === '1' ? 'flex' : 'none'; };
+          if (m && d) { m.addEventListener('change', ver); ver(); } })();</script>
+        {% if not turno %}<p class="hint">No hay caja abierta: si se devuelve dinero, elige que salga de la caja mayor.</p>{% endif %}
       </form>
     </details>
     {% endif %}

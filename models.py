@@ -5,6 +5,7 @@ Todas las tablas usan el prefijo mc_ para poder compartir una base de Supabase c
 (Moto Speed usa ts_, así que no se mezclan).
 """
 import contextvars
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -104,6 +105,7 @@ TIPOS_MOV = {
     "inicial": "Inventario inicial",
     "compra": "Compra",
     "anula_compra": "Anulación de compra",
+    "edita_compra": "Edición de compra",
     "devolucion_compra": "Devolución a proveedor",
     "venta": "Venta",
     "anula_venta": "Anulación de venta",
@@ -112,16 +114,21 @@ TIPOS_MOV = {
     "ajuste_salida": "Ajuste (salida)",
     "anula_ajuste": "Anulación de ajuste",
     "carga": "Carga masiva",
+    "desarme_salida": "Desarme (sale)",
+    "desarme_entrada": "Desarme (entra)",
+    "anula_desarme": "Anulación de desarme",
 }
 CATEGORIAS_CAJA_MENOR = ["Transporte y domicilios", "Mensajería", "Aseo y cafetería", "Papelería", "Alimentación",
                          "Mantenimiento menor", "Herramienta menor", "Otros"]
 # cómo se llama cada salida de caja según su origen (para discriminar los egresos)
 CLASE_EGRESO = {"compra": "Pago a proveedor", "proveedor": "Pago a proveedor", "caja_menor": "Caja menor",
                 "gasto": "Gasto del negocio", "nomina": "Nómina", "devolucion": "Devolución a cliente",
-                "reverso": "Reversos", "manual": "Otras salidas", "ajuste": "Ajuste de caja"}
+                "reverso": "Reversos", "manual": "Otras salidas", "ajuste": "Ajuste de caja",
+                "caja_mayor": "Traslado a caja mayor", "mecanico": "Pago al mecánico"}
 CATEGORIAS_GASTO = ["Arriendo", "Servicios públicos", "Internet y teléfono", "Transporte y domicilios",
                     "Publicidad", "Mantenimiento del local", "Papelería y empaques", "Impuestos",
-                    "Contador", "Comisiones bancarias", "Otros"]
+                    "Contador", "Comisiones bancarias", "Fletes de devolución (contraentrega)", "Otros"]
+CAT_FLETE_DEV = "Fletes de devolución (contraentrega)"
 TIPOS_PAGO_EMP = {"fijo": "Sueldo fijo", "comision": "Solo comisión", "mixto": "Sueldo + comisión"}
 UNIDADES = ["unidad", "par", "juego", "kit", "litro", "galón", "metro", "caja"]
 
@@ -199,7 +206,15 @@ class Usuario(UserMixin, EmpresaMixin, db.Model):
         return self.rol in ("admin", "superadmin")
 
     def puede(self, *roles):
-        return self.es_admin or self.rol in roles
+        if self.es_admin or self.rol in roles:
+            return True
+        # el cajero también maneja compras, proveedores, ajustes y kardex (lo de bodega)
+        return self.rol == "cajero" and "bodega" in roles
+
+    @property
+    def corrige(self):
+        """Puede corregir: editar/anular compras, cambiar medios de pago, ajustes de caja, reabrir caja, unir clientes…"""
+        return self.rol in ("admin", "superadmin", "cajero")
 
     @property
     def es_preventista(self):
@@ -207,7 +222,7 @@ class Usuario(UserMixin, EmpresaMixin, db.Model):
 
     @property
     def ve_costos(self):
-        return self.rol in ("admin", "superadmin", "bodega")
+        return self.rol in ("admin", "superadmin", "bodega", "cajero")
 
 
 class Config(EmpresaMixin, db.Model):
@@ -226,6 +241,10 @@ class Config(EmpresaMixin, db.Model):
     logo = deferred(db.Column(db.LargeBinary))
     logo_mime = db.Column(db.String(40))
     logo_v = db.Column(db.Integer, default=0)
+    # sello oficial de medios de pago (imagen que Wompi entrega a sus comercios) para la tienda
+    sello_pagos = db.Column(db.LargeBinary)
+    sello_pagos_mime = db.Column(db.String(40))
+    sello_pagos_v = db.Column(db.Integer, default=0)
     ancho_ticket = db.Column(db.Integer, default=80)  # 58 u 80 mm
     lat = db.Column(db.Float)   # ubicación del local: punto de partida de las rutas
     lng = db.Column(db.Float)
@@ -240,6 +259,21 @@ class Config(EmpresaMixin, db.Model):
     tienda_activa = db.Column(db.Boolean, nullable=False, default=True)
     # reporte para socios: enlace secreto de solo consulta, sin usuario ni clave
     socios_token = db.Column(db.String(40))
+    caja_base_meta = db.Column(db.Float, nullable=False, default=400000)   # efectivo que se deja en la caja diaria
+    # guía de envío contraentrega (transportadora)
+    sig_guia = db.Column(db.Integer, default=1)
+    guia_prefijo = db.Column(db.String(12))
+    guia_codigo = db.Column(db.String(40))          # código de cliente en la transportadora (ej. GMS-9900052)
+    guia_transportadora = db.Column(db.String(60))
+    guia_servicio = db.Column(db.String(60))
+    guia_rem_nombre = db.Column(db.String(120))
+    guia_rem_doc = db.Column(db.String(30))
+    guia_rem_tel = db.Column(db.String(40))
+    guia_rem_ciudad = db.Column(db.String(80))
+    guia_rem_dir = db.Column(db.String(200))
+    pos_sin_conexion = db.Column(db.Boolean, default=False)  # el POS guarda las ventas si se cae la conexión y las envía después
+    bancos_directo = db.Column(db.Boolean, default=True)    # lo que entra por bancos (BOLD, Nequi…) en ventas y abonos pasa de una vez a la caja mayor
+    caja_mayor_auto = db.Column(db.Boolean, default=True)   # al cerrar la caja, lo que pase de la base va solo a la caja mayor
     socios_activo = db.Column(db.Boolean, nullable=False, default=False)
     socios_visitas = db.Column(db.Integer, nullable=False, default=0)
     socios_ultima = db.Column(db.DateTime)
@@ -247,6 +281,12 @@ class Config(EmpresaMixin, db.Model):
     tienda_envio = db.Column(db.String(300), default="Domicilios en la ciudad con costo según la zona. Envíos nacionales por transportadora (pago contra entrega o anticipado).")
     tienda_muestra_agotados = db.Column(db.Boolean, nullable=False, default=True)
     reserva_horas = db.Column(db.Integer, nullable=False, default=48)
+    # horario del local («08:00-18:00»; vacío = cerrado) y redes, para la portada de la tienda
+    horario_lv = db.Column(db.String(20), default="08:00-18:00")
+    horario_sab = db.Column(db.String(20), default="08:00-17:00")
+    horario_dom = db.Column(db.String(20), default="08:00-12:00")
+    facebook_url = db.Column(db.String(200))
+    instagram_url = db.Column(db.String(200))
     # nómina (Colombia 2026, editable)
     smmlv = db.Column(db.Float, default=1750905)
     aux_transporte = db.Column(db.Float, default=249095)
@@ -261,14 +301,21 @@ class Config(EmpresaMixin, db.Model):
     sig_ajuste = db.Column(db.Integer, nullable=False, default=1)
     sig_carga = db.Column(db.Integer, nullable=False, default=1)
     sig_vale = db.Column(db.Integer, nullable=False, default=1)
+    sig_ajuste_caja = db.Column(db.Integer, nullable=False, default=1)
+    sig_egreso_mayor = db.Column(db.Integer, nullable=False, default=1)
     sig_cod_interno = db.Column(db.Integer, nullable=False, default=0)  # el primero es 0000
     sig_anulacion = db.Column(db.Integer, nullable=False, default=1)
     sig_dev_compra = db.Column(db.Integer, nullable=False, default=1)
+    sig_desarme = db.Column(db.Integer, default=1)
     sig_aporte = db.Column(db.Integer, nullable=False, default=1)
     # Facturación electrónica con el facturador gratuito de la DIAN (se digita allá; aquí se lleva el control)
     fe_activa = db.Column(db.Boolean, nullable=False, default=False)
     fe_desde = db.Column(db.Date)                       # desde qué fecha las ventas se deben facturar
     fe_url = db.Column(db.String(200))                  # dirección del facturador
+    # "pedido": solo se facturan las ventas en las que el cliente pide factura · "todas": todas las ventas desde fe_desde
+    fe_modo = db.Column(db.String(10), default="pedido")
+    mecanico_nombre = db.Column(db.String(80))
+    conteo_mayor = db.Column(db.Text)                   # conteo de billetes y monedas de la caja mayor (JSON)          # el mecánico al que se le recauda la mano de obra
     fe_uvt = db.Column(db.Float, nullable=False, default=52374)      # valor UVT del año
     fe_tope_uvt = db.Column(db.Float, nullable=False, default=3500)  # tope de ingresos para no estar obligado
     fe_aviso_pct = db.Column(db.Float, nullable=False, default=80)   # avisar desde este % del tope
@@ -277,6 +324,11 @@ class Config(EmpresaMixin, db.Model):
     color_acento = db.Column(db.String(7), default="#d7141a")
     color_nav = db.Column(db.String(7), default="#121212")
     logo_redondo = db.Column(db.Boolean, nullable=False, default=True)  # el logo grande se muestra recortado en círculo
+    # recordatorios a clientes (cambio de aceite, etc.) y promociones por WhatsApp
+    msg_recordatorio = db.Column(db.String(500), default="Hola {nombre} 👋 Ya van {dias} días desde que "
+                                 "compraste {producto}{moto_txt}. Es buen momento para el cambio 🛢️. Te esperamos en el almacén "
+                                 "o pídelo por aquí.")
+    recordar_semilla = db.Column(db.Boolean, default=False)   # ya se pusieron los 25 días a los aceites
 
 
 class MedioPago(EmpresaMixin, db.Model):
@@ -287,6 +339,10 @@ class MedioPago(EmpresaMixin, db.Model):
     detalle = db.Column(db.String(160))  # ej. número de cuenta o celular, se muestra en la tienda
     activo = db.Column(db.Boolean, nullable=False, default=True)
     orden = db.Column(db.Integer, nullable=False, default=10)
+    # medio conectado a Wompi: solo se acepta en una venta con un cobro de Wompi aprobado
+    wompi = db.Column(db.Boolean, nullable=False, default=False)
+    # 4x1000: el banco cobra este valor por mil en cada pago o envío que sale de la cuenta (BOLD = 4)
+    gmf = db.Column(db.Float, default=0)
 
     @property
     def es_efectivo(self):
@@ -347,6 +403,7 @@ class Producto(EmpresaMixin, db.Model):
     ganancia_valor = db.Column(db.Float)
     activo = db.Column(db.Boolean, nullable=False, default=True)
     imagen = deferred(db.Column(db.LargeBinary))
+    imagen_mini = deferred(db.Column(db.LargeBinary))   # miniatura de 400 px para listados (pesa ~15 KB)
     imagen_mime = db.Column(db.String(40))
     imagen_v = db.Column(db.Integer, nullable=False, default=0)
     creado = db.Column(db.DateTime, default=ahora)
@@ -356,9 +413,19 @@ class Producto(EmpresaMixin, db.Model):
     # Bodega virtual: se vende como si hubiera, pero no hay unidades físicas. Usa un costo virtual
     # hasta que se compre de verdad; ahí pasa al inventario real con costo promedio.
     virtual = db.Column(db.Boolean, nullable=False, default=False)
+    servicio = db.Column(db.Boolean, default=False)   # mano de obra u otro servicio: no maneja inventario
     costo_virtual = db.Column(db.Float, nullable=False, default=0)
     # al vender la última unidad real vuelve solo a la bodega virtual (con el último costo de compra)
     volver_virtual = db.Column(db.Boolean, nullable=False, default=False)
+    # Comprado en promoción: el cajero/vendedor ve un aviso para buscar venderlo
+    promo_compra = db.Column(db.Boolean, nullable=False, default=False)
+    promo_nota = db.Column(db.String(160))
+    # "arrastre": lo creó el cajero en una venta de arrastre (repuesto que no se tenía y se compra afuera)
+    origen = db.Column(db.String(12))
+    imagen_lote = db.Column(db.String(80))   # foto de catálogo puesta automáticamente (fotos_catalogo.py)
+    donde_comprar = db.Column(db.String(120))  # proveedor / almacén donde se consigue
+    # días después de la venta para recordarle al cliente que vuelva (aceite: 25). Vacío o 0 = no recordar
+    recordar_dias = db.Column(db.Integer)
 
     def texto_base(self):
         """Texto de búsqueda sin las equivalencias (para filtrar las variantes de la tienda)."""
@@ -476,6 +543,8 @@ class Cliente(EmpresaMixin, db.Model):
     cupo = db.Column(db.Float, nullable=False, default=0)
     plazo_dias = db.Column(db.Integer, nullable=False, default=30)
     notas = db.Column(db.String(300))
+    moto = db.Column(db.String(80))   # modelo de moto (CB125F, Gixxer, AX100…)
+    ciudad = db.Column(db.String(80))
     activo = db.Column(db.Boolean, nullable=False, default=True)
     creado = db.Column(db.DateTime, default=ahora)
 
@@ -541,6 +610,8 @@ class Turno(EmpresaMixin, db.Model):
     """Un turno de caja: apertura con base, movimientos y cierre con arqueo."""
     __tablename__ = "mc_turnos"
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(40))   # apertura hecha en el POS sin conexión (para no abrir dos veces)
+    conteo_guardado = db.Column(db.Text)   # arqueo a medias guardado sin cerrar (JSON: cantidades por billete, nota, quién, cuándo)
     numero = db.Column(db.Integer, nullable=False)
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"), nullable=False)
     usuario = db.relationship("Usuario", foreign_keys=[usuario_id])
@@ -557,10 +628,89 @@ class Turno(EmpresaMixin, db.Model):
     denominaciones = db.Column(db.Text)  # JSON {"100000": 3, ...}
     resumen = db.Column(db.Text)         # JSON con totales por medio al cerrar
     nota_cierre = db.Column(db.String(300))
+    # reabierta por el administrador solo para ajustes (estado "ajuste"): el efectivo queda bloqueado
+    reabierto_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    reabierto_por = db.relationship("Usuario", foreign_keys=[reabierto_por_id])
+    reabierto_en = db.Column(db.DateTime)
+    motivo_reapertura = db.Column(db.String(300))
+    ajustes_log = db.Column(db.Text)  # bitácora de reaperturas y ajustes
 
     @property
     def abierto(self):
         return self.estado == "abierto"
+
+    @property
+    def en_ajuste(self):
+        return self.estado == "ajuste"
+
+
+class MovCajaMayor(EmpresaMixin, db.Model):
+    """Caja mayor (tesorería): donde se guarda lo que sobra de la caja diaria, por medio de pago."""
+    __tablename__ = "mc_caja_mayor"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    tipo = db.Column(db.String(10), nullable=False)          # entrada / salida
+    valor = db.Column(db.Float, nullable=False)
+    medio_id = db.Column(db.Integer, db.ForeignKey("mc_medios_pago.id"), nullable=False)
+    medio = db.relationship("MedioPago")
+    concepto = db.Column(db.String(200), nullable=False)
+    origen = db.Column(db.String(20), nullable=False, default="manual")   # traslado / devolucion / manual / ajuste / pago_compra / gasto
+    categoria = db.Column(db.String(60))
+    ref_id = db.Column(db.Integer)            # compra o gasto que se pagó desde la caja mayor
+    numero = db.Column(db.Integer)            # comprobante de egreso CE-0001 (pagos y salidas)
+    beneficiario = db.Column(db.String(140))  # quien recibe la plata
+
+    @property
+    def folio(self):
+        return f"CE-{self.numero:04d}" if self.numero else ""
+    mov_caja_id = db.Column(db.Integer, db.ForeignKey("mc_mov_caja.id"))  # movimiento enlazado en la caja diaria
+    gmf_de_id = db.Column(db.Integer)         # este egreso es el 4x1000 cobrado por el egreso con ese id
+    turno_id = db.Column(db.Integer, db.ForeignKey("mc_turnos.id"))
+    turno = db.relationship("Turno")
+    anulado = db.Column(db.Boolean, nullable=False, default=False)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario", foreign_keys=[usuario_id])
+
+
+CATEGORIAS_CAJA_MAYOR = ["Consignación al banco", "Retiro de socio", "Préstamo", "Otra salida"]
+
+
+MOTIVOS_AJUSTE_CAJA = ["Sobrante", "Faltante", "Corrección de un error", "Dinero de prueba", "Saldo inicial", "Otro"]
+
+
+class AjusteCaja(EmpresaMixin, db.Model):
+    """Documento de ajuste de caja (AJC-0001): corrige la caja diaria o la caja mayor con una entrada
+    o una salida y su motivo. Es distinto al traslado entre cajas."""
+    __tablename__ = "mc_ajustes_caja"
+    id = db.Column(db.Integer, primary_key=True)
+    numero = db.Column(db.Integer, nullable=False, index=True)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    caja = db.Column(db.String(10), nullable=False)      # diaria / mayor
+    tipo = db.Column(db.String(10), nullable=False)      # ingreso / egreso
+    valor = db.Column(db.Float, nullable=False)
+    medio_id = db.Column(db.Integer, db.ForeignKey("mc_medios_pago.id"), nullable=False)
+    medio = db.relationship("MedioPago")
+    motivo = db.Column(db.String(60), nullable=False)
+    detalle = db.Column(db.String(300), nullable=False)
+    turno_id = db.Column(db.Integer, db.ForeignKey("mc_turnos.id"))
+    turno = db.relationship("Turno")
+    mov_caja_id = db.Column(db.Integer, db.ForeignKey("mc_mov_caja.id"))
+    mov_mayor_id = db.Column(db.Integer, db.ForeignKey("mc_caja_mayor.id"))
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario", foreign_keys=[usuario_id])
+    anulado = db.Column(db.Boolean, nullable=False, default=False)
+    anulado_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    anulado_por = db.relationship("Usuario", foreign_keys=[anulado_por_id])
+    anulado_fecha = db.Column(db.DateTime)
+    motivo_anulacion = db.Column(db.String(200))
+
+    @property
+    def folio(self):
+        return f"AJC-{self.numero:04d}"
+
+    @property
+    def nombre_caja(self):
+        return "Caja mayor" if self.caja == "mayor" else "Caja diaria"
 
 
 class MovCaja(EmpresaMixin, db.Model):
@@ -644,12 +794,151 @@ class MensajeLectura(EmpresaMixin, db.Model):
     __table_args__ = (db.UniqueConstraint("mensaje_id", "usuario_id"),)
 
 
+class Desarme(EmpresaMixin, db.Model):
+    """Dividir un repuesto en otros (ej. COMBO FAROLA → CARENAJE + FAROLA): sale el original y entran las partes,
+    repartiendo su costo como se elija. No mueve plata."""
+    __tablename__ = "mc_desarmes"
+    id = db.Column(db.Integer, primary_key=True)
+    numero = db.Column(db.Integer, nullable=False)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora)
+    producto_id = db.Column(db.Integer, db.ForeignKey("mc_productos.id"), nullable=False)
+    producto = db.relationship("Producto")
+    cantidad = db.Column(db.Float, nullable=False)
+    costo_total = db.Column(db.Float, nullable=False, default=0)
+    nota = db.Column(db.String(300))
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+    anulado = db.Column(db.Boolean, nullable=False, default=False)
+    partes = db.relationship("DesarmeItem", backref="desarme", cascade="all, delete-orphan", order_by="DesarmeItem.id")
+
+    @property
+    def folio(self):
+        return f"D-{self.numero:04d}"
+
+
+class DesarmeItem(EmpresaMixin, db.Model):
+    __tablename__ = "mc_desarme_items"
+    id = db.Column(db.Integer, primary_key=True)
+    desarme_id = db.Column(db.Integer, db.ForeignKey("mc_desarmes.id"), nullable=False, index=True)
+    producto_id = db.Column(db.Integer, db.ForeignKey("mc_productos.id"), nullable=False)
+    producto = db.relationship("Producto")
+    cantidad = db.Column(db.Float, nullable=False)
+    costo_total = db.Column(db.Float, nullable=False, default=0)
+
+    @property
+    def costo_unitario(self):
+        return self.costo_total / self.cantidad if self.cantidad else 0
+
+
+class CotizacionProv(EmpresaMixin, db.Model):
+    """PDF de cotización / factura de un proveedor subido para cargarlo como compra. Queda guardado (con lo que se
+    vaya emparejando) hasta que se aprueba —crea la compra— o se descarta."""
+    __tablename__ = "mc_cotizaciones_prov"
+    id = db.Column(db.Integer, primary_key=True)
+    proveedor_id = db.Column(db.Integer, db.ForeignKey("mc_proveedores.id"), nullable=False, index=True)
+    proveedor = db.relationship("Proveedor")
+    numero = db.Column(db.String(40))
+    fecha_doc = db.Column(db.String(20))
+    total = db.Column(db.Float, default=0)
+    datos = db.Column(db.Text)              # JSON de lo leído del PDF
+    elegidos = db.Column(db.Text)           # JSON {i: producto_id} de lo emparejado
+    pdf = db.deferred(db.Column(db.LargeBinary))
+    pdf_nombre = db.Column(db.String(160))
+    estado = db.Column(db.String(12), nullable=False, default="pendiente", index=True)   # pendiente | aprobada | descartada
+    compra_id = db.Column(db.Integer, db.ForeignKey("mc_compras.id"))
+    compra = db.relationship("Compra")
+    creado = db.Column(db.DateTime, nullable=False, default=ahora)
+    creado_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    creado_por = db.relationship("Usuario", foreign_keys=[creado_por_id])
+    actualizado = db.Column(db.DateTime, default=ahora)
+    cerrado_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    cerrado = db.Column(db.DateTime)
+
+    @property
+    def lineas(self):
+        import json
+        return (json.loads(self.datos or "{}")).get("lineas", [])
+
+    @property
+    def mapa(self):
+        import json
+        return {int(k): v for k, v in json.loads(self.elegidos or "{}").items()}
+
+    @property
+    def avance(self):
+        n = len(self.lineas)
+        return len([i for i in self.mapa if i < n]), n
+
+
+class ManoObra(EmpresaMixin, db.Model):
+    """Mano de obra del mecánico cobrada junto con una venta. La plata entra a la caja pero es del mecánico:
+    no cuenta como venta ni utilidad y queda «por pagar al mecánico» hasta que se le paga."""
+    __tablename__ = "mc_mano_obra"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    venta_id = db.Column(db.Integer, db.ForeignKey("mc_ventas.id"), index=True)
+    venta = db.relationship("Venta", backref=db.backref("manos_obra", lazy="dynamic"))
+    valor = db.Column(db.Float, nullable=False)
+    movs = db.Column(db.String(200))                    # ids de MovCaja con que entró la plata (puede ser mixto)
+    turno_id = db.Column(db.Integer, db.ForeignKey("mc_turnos.id"))
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    pagado = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    pago_id = db.Column(db.Integer, db.ForeignKey("mc_pagos_mecanico.id"))
+    anulado = db.Column(db.Boolean, nullable=False, default=False)
+
+
+class PagoMecanico(EmpresaMixin, db.Model):
+    __tablename__ = "mc_pagos_mecanico"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    valor = db.Column(db.Float, nullable=False)
+    fuente = db.Column(db.String(10), nullable=False)   # caja / mayor
+    mov_caja_id = db.Column(db.Integer)
+    mov_mayor_id = db.Column(db.Integer)
+    nota = db.Column(db.String(200))
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+    anulado = db.Column(db.Boolean, nullable=False, default=False)
+    items = db.relationship("ManoObra", backref="pago", lazy="select")
+
+
+class ProveedorRef(EmpresaMixin, db.Model):
+    """Cómo escribe un proveedor un repuesto en sus cotizaciones (código + nombre, a veces cortados) y a cuál de
+    nuestros repuestos corresponde: se aprende al cruzar una cotización y se propone sola la próxima vez."""
+    __tablename__ = "mc_proveedor_refs"
+    id = db.Column(db.Integer, primary_key=True)
+    proveedor_id = db.Column(db.Integer, db.ForeignKey("mc_proveedores.id"), nullable=False, index=True)
+    clave = db.Column(db.String(200), nullable=False, index=True)   # código + nombre normalizados
+    texto = db.Column(db.String(200))                               # como viene en la cotización
+    producto_id = db.Column(db.Integer, db.ForeignKey("mc_productos.id"), nullable=False)
+    producto = db.relationship("Producto")
+    actualizado = db.Column(db.DateTime, default=ahora)
+
+
+class CambioReferencia(EmpresaMixin, db.Model):
+    """Historial de cada cambio en la referencia / motos donde sirve de un repuesto (quién, cuándo, antes y después)."""
+    __tablename__ = "mc_cambios_referencia"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    producto_id = db.Column(db.Integer, db.ForeignKey("mc_productos.id"), nullable=False, index=True)
+    producto = db.relationship("Producto")
+    campo = db.Column(db.String(20), nullable=False)    # referencia / compatibilidad / equivalencias
+    antes = db.Column(db.Text)
+    despues = db.Column(db.Text)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+
+
+CAMPOS_REFERENCIA = {"referencia": "Referencia", "compatibilidad": "Compatible con (motos)", "equivalencias": "Equivalencias"}
+
+
 def mensajes_de(usuario):
     """Mensajes que puede ver el usuario: el admin ve todos; los demás, los enviados a todos."""
     q = Mensaje.query
+    personal = or_(~Mensaje.para.like("u:%"), Mensaje.para == f"u:{usuario.id}")   # "u:<id>": solo para ese usuario
     if not usuario.es_admin:
-        q = q.filter(Mensaje.para == "todos")
-    return q
+        return q.filter(or_(Mensaje.para == "todos", Mensaje.para == f"u:{usuario.id}"))
+    return q.filter(personal)
 
 
 def mensajes_sin_leer(usuario):
@@ -661,7 +950,7 @@ def mensajes_sin_leer(usuario):
 
 
 def marcar_leido(m, usuario):
-    if m.para == "admin" and not m.leido:
+    if (m.para == "admin" or (m.para or "").startswith("u:")) and not m.leido:
         m.leido, m.leido_por_id, m.leido_fecha = True, usuario.id, ahora()
     if not MensajeLectura.query.filter_by(mensaje_id=m.id, usuario_id=usuario.id).first():
         db.session.add(MensajeLectura(mensaje_id=m.id, usuario_id=usuario.id))
@@ -670,7 +959,7 @@ def marcar_leido(m, usuario):
 def leido_por(m, usuario):
     if m.autor_id == usuario.id:
         return True
-    if m.para == "admin" and m.leido:
+    if (m.para == "admin" or (m.para or "").startswith("u:")) and m.leido:
         return True
     return any(l.usuario_id == usuario.id for l in m.lecturas)
 
@@ -690,10 +979,45 @@ class Compra(EmpresaMixin, db.Model):
     nota = db.Column(db.String(300))
     anulada = db.Column(db.Boolean, nullable=False, default=False)
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
-    usuario = db.relationship("Usuario")
+    usuario = db.relationship("Usuario", foreign_keys=[usuario_id])
     items = db.relationship("CompraItem", backref="compra", cascade="all, delete-orphan")
     pagos = db.relationship("PagoCompra", backref="compra", cascade="all, delete-orphan",
                             order_by="PagoCompra.fecha")
+    # compra de contado que pagó un socio de su bolsillo: el proveedor quedó pagado y el saldo se le debe al socio
+    socio_id = db.Column(db.Integer, db.ForeignKey("mc_socios.id"), index=True)
+    socio = db.relationship("Socio")
+    socio_medio = db.Column(db.String(60))   # cómo le pagó el socio al proveedor (ej. Transferencia)
+    # verificación física de la mercancía que llegó contra la factura
+    verif_fecha = db.Column(db.DateTime)
+    verif_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    verif_por = db.relationship("Usuario", foreign_keys=[verif_por_id])
+    verif_datos = db.Column(db.Text)          # JSON {item_id: cantidad recibida}
+    verif_nota = db.Column(db.String(300))
+
+    @property
+    def verificacion(self):
+        """[(item, facturado, recibido|None)] y resumen de la última verificación."""
+        try:
+            d = json.loads(self.verif_datos or "{}")
+        except ValueError:
+            d = {}
+        filas = []
+        for it in self.items:
+            fact = (it.cantidad or 0) - (it.devuelto or 0)
+            rec = d.get(str(it.id))
+            filas.append((it, fact, None if rec is None else float(rec)))
+        return filas
+
+    @property
+    def verif_diferencias(self):
+        return [(it, f, r) for it, f, r in self.verificacion if r is not None and abs(r - f) > 1e-9]
+
+    @property
+    def acreedor(self):
+        """A quién se le debe el saldo: al socio que la pagó o al proveedor."""
+        if self.socio:
+            return f"{self.socio.nombre} (socio)"
+        return self.proveedor.nombre if self.proveedor else "proveedor"
 
     @property
     def saldo(self):
@@ -719,6 +1043,17 @@ class CompraItem(EmpresaMixin, db.Model):
     cantidad = db.Column(db.Float, nullable=False)
     costo_unitario = db.Column(db.Float, nullable=False)
     devuelto = db.Column(db.Float, nullable=False, default=0)
+    credito = db.Column(db.Boolean, default=False)   # esta línea se compró a crédito (cuenta por pagar)
+    pagado = db.Column(db.Float, nullable=False, default=0)   # cuánto de esta línea ya se le pagó al proveedor
+
+    @property
+    def neto(self):
+        """Valor de la línea descontando lo devuelto al proveedor."""
+        return max((self.cantidad - (self.devuelto or 0)) * self.costo_unitario, 0)
+
+    @property
+    def por_pagar(self):
+        return max(self.neto - (self.pagado or 0), 0)
 
     @property
     def subtotal(self):
@@ -775,6 +1110,12 @@ class PagoCompra(EmpresaMixin, db.Model):
     desde_caja = db.Column(db.Boolean, nullable=False, default=False)
     mov_caja_id = db.Column(db.Integer)
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    # soporte del pago (foto del comprobante de transferencia, recibo firmado o PDF)
+    soporte = db.deferred(db.Column(db.LargeBinary))
+    soporte_mime = db.Column(db.String(60))
+    soporte_nombre = db.Column(db.String(160))
+    concepto = db.Column(db.String(120))   # pagos sin plata: ej. «El socio la dejó como aporte (Inversión inicial)»
+    mov_mayor_id = db.Column(db.Integer)   # salida de la caja mayor con que se pagó (si salió de allá)
 
 
 class CargaMasiva(EmpresaMixin, db.Model):
@@ -878,9 +1219,18 @@ class AjusteItem(EmpresaMixin, db.Model):
 
 class Venta(EmpresaMixin, db.Model):
     __tablename__ = "mc_ventas"
+
+    @property
+    def guia_folio(self):
+        if not self.guia_numero:
+            return ""
+        return f"{config().guia_prefijo or 'NE-MS'}{self.guia_numero:05d}"
+
     id = db.Column(db.Integer, primary_key=True)
     numero = db.Column(db.Integer, nullable=False, index=True)
     token = db.Column(db.String(40), unique=True)  # para el recibo público por WhatsApp
+    uid = db.Column(db.String(40), unique=True)    # código único que manda el POS: si llega dos veces, no se registra doble
+    hecha_sin_conexion = db.Column(db.DateTime)    # hora en que se cobró en el POS si se guardó sin conexión y llegó después
     fecha = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
     cliente_id = db.Column(db.Integer, db.ForeignKey("mc_clientes.id"))
     cliente = db.relationship("Cliente", backref=db.backref("ventas", lazy="dynamic"))
@@ -895,12 +1245,39 @@ class Venta(EmpresaMixin, db.Model):
     costo = db.Column(db.Float, nullable=False, default=0)
     pagado = db.Column(db.Float, nullable=False, default=0)
     cambio = db.Column(db.Float, nullable=False, default=0)
+    # confirmación de la devuelta en efectivo: quién dijo que la entregó y cuánto (si entregó otra cantidad)
+    devuelta_ok = db.Column(db.Boolean)
+    devuelta_fecha = db.Column(db.DateTime)
+    devuelta_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    devuelta_por = db.relationship("Usuario", foreign_keys=[devuelta_por_id])
+    devuelta_entregada = db.Column(db.Float)   # lo que dijo haber entregado si fue distinto a la devuelta
+    devuelta_nota = db.Column(db.String(200))
     devuelto = db.Column(db.Float, nullable=False, default=0)        # valor devuelto por el cliente
     costo_devuelto = db.Column(db.Float, nullable=False, default=0)
     iva_devuelto = db.Column(db.Float, nullable=False, default=0)
     credito = db.Column(db.Boolean, nullable=False, default=False)
     vence = db.Column(db.Date)
     origen = db.Column(db.String(12), nullable=False, default="pos")  # pos / tienda
+    # venta de arrastre: incluye repuestos que no se tenían; se compran afuera para entregarlos
+    arrastre = db.Column(db.Boolean, nullable=False, default=False)
+    moto = db.Column(db.String(80))   # modelo de la moto del cliente en esta venta
+    # envío contraentrega: la transportadora le cobra al cliente y luego paga (se registra como abono)
+    desc_extra = db.Column(db.Float, default=0)        # descuento dado después de la venta (ventas a crédito)
+    desc_extra_motivo = db.Column(db.String(300))
+    contraentrega = db.Column(db.Boolean, default=False)
+    # contraentrega que el cliente no recibió: la mercancía vuelve y el flete lo paga Moto Speed
+    ce_rechazada = db.Column(db.Boolean, default=False)
+    ce_rechazo_fecha = db.Column(db.DateTime)
+    ce_rechazo_motivo = db.Column(db.String(200))
+    ce_flete = db.Column(db.Float)                 # lo que cobró la transportadora (None = aún no se sabe)
+    guia_numero = db.Column(db.Integer)
+    guia_transportadora = db.Column(db.String(60))
+    guia_externa = db.Column(db.String(60))     # número de guía que da la transportadora
+    envio_ciudad = db.Column(db.String(80))
+    envio_direccion = db.Column(db.String(200))
+    envio_nota = db.Column(db.String(200))
+    envio_mas_envio = db.Column(db.Boolean, default=True)   # el cliente paga también el envío
+    envio_fecha = db.Column(db.DateTime)
     pedido_id = db.Column(db.Integer)
     estado = db.Column(db.String(10), nullable=False, default="pagada")  # pagada / credito / anulada
     nota = db.Column(db.String(300))
@@ -917,6 +1294,8 @@ class Venta(EmpresaMixin, db.Model):
     anulada_por = db.relationship("Usuario", foreign_keys=[anulada_por_id])
     anulada_reembolso = db.Column(db.String(255))  # "Efectivo|50000;Nequi|20000": lo que se le devolvió al cliente
     # factura electrónica hecha en el facturador gratuito de la DIAN
+    mano_obra = db.Column(db.Float, default=0)          # cobrado al cliente para el mecánico: NO es venta del negocio
+    fe_pide = db.Column(db.Boolean, default=False)     # el cliente pidió factura electrónica (modo "pedido")
     fe_numero = db.Column(db.String(40), index=True)
     fe_cufe = db.Column(db.String(120))
     fe_fecha = db.Column(db.DateTime)
@@ -984,9 +1363,11 @@ class VentaItem(EmpresaMixin, db.Model):
     iva_pct = db.Column(db.Float, nullable=False, default=0)
     costo_unitario = db.Column(db.Float, nullable=False, default=0)
     devuelto = db.Column(db.Float, nullable=False, default=0)
+    credito = db.Column(db.Boolean, default=False)   # este repuesto quedó fiado (a crédito) en la venta
     # bodega virtual: unidades vendidas que aún no existen físicamente y su costo estimado
     por_surtir = db.Column(db.Float, nullable=False, default=0)
     costo_estimado = db.Column(db.Float, nullable=False, default=0)
+    arrastre = db.Column(db.Boolean, nullable=False, default=False)  # línea vendida como venta de arrastre
 
     @property
     def neto_unitario(self):
@@ -1011,6 +1392,19 @@ class PagoVenta(EmpresaMixin, db.Model):
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
 
 
+DENOMS_COP = [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50]
+
+
+def billetes_para(valor):
+    """Billetes y monedas sugeridos para entregar una devuelta: [(denominación, cantidad)]."""
+    out, resto = [], int(round(valor))
+    for d in DENOMS_COP:
+        n, resto = divmod(resto, d)
+        if n:
+            out.append((d, n))
+    return out
+
+
 class Devolucion(EmpresaMixin, db.Model):
     __tablename__ = "mc_devoluciones"
     id = db.Column(db.Integer, primary_key=True)
@@ -1023,8 +1417,22 @@ class Devolucion(EmpresaMixin, db.Model):
     reembolso = db.Column(db.Float, nullable=False, default=0)
     medio_id = db.Column(db.Integer, db.ForeignKey("mc_medios_pago.id"))
     medio = db.relationship("MedioPago")
+    desde_mayor = db.Column(db.Boolean, default=False)   # el reembolso salió de la caja mayor (no de la caja del día)
     motivo = db.Column(db.String(255))
     detalle = db.Column(db.Text)  # JSON de líneas devueltas
+    # reembolso repartido «como pagó el cliente»: JSON [{"medio_id", "valor", "mayor"}]; vacío = un solo medio
+    partes = db.Column(db.Text)
+
+    @property
+    def reembolsos(self):
+        """[(medio, valor, desde_mayor)] de lo que se le devolvió al cliente."""
+        import json as _json
+        if self.partes:
+            out = []
+            for p in _json.loads(self.partes):
+                out.append((db.session.get(MedioPago, p["medio_id"]), p["valor"], bool(p.get("mayor"))))
+            return out
+        return [(self.medio, self.reembolso or 0, bool(self.desde_mayor))] if self.reembolso and self.medio else []
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
 
 
@@ -1091,7 +1499,14 @@ class Pedido(EmpresaMixin, db.Model):
     estado = db.Column(db.String(12), nullable=False, default="pendiente", index=True)  # pendiente / confirmado / cancelado
     venta_id = db.Column(db.Integer)
     gestion_nota = db.Column(db.String(300))
+    # pago en línea con Wompi (el pedido sigue pendiente hasta que el cajero lo confirma y despacha)
+    pagado_wompi = db.Column(db.Float, nullable=False, default=0)
+    wompi_tx = db.Column(db.String(60))
     items = db.relationship("PedidoItem", backref="pedido", cascade="all, delete-orphan")
+
+    @property
+    def pagado_en_linea(self):
+        return (self.pagado_wompi or 0) > 0
 
     @property
     def folio(self):
@@ -1100,6 +1515,31 @@ class Pedido(EmpresaMixin, db.Model):
     @property
     def es_preventa(self):
         return self.origen == "preventa"
+
+
+class CobroWompi(EmpresaMixin, db.Model):
+    """Cada intento de cobro con Wompi: pago en línea de un pedido de la tienda o cobro con QR desde la caja."""
+    __tablename__ = "mc_cobros_wompi"
+    id = db.Column(db.Integer, primary_key=True)
+    referencia = db.Column(db.String(60), unique=True, nullable=False)   # la que se le manda a Wompi
+    token = db.Column(db.String(40), unique=True, nullable=False)        # enlace público /pagar/<token>
+    tipo = db.Column(db.String(10), nullable=False, default="pos")       # pos / pedido
+    pedido_id = db.Column(db.Integer, db.ForeignKey("mc_pedidos.id"), index=True)
+    pedido = db.relationship("Pedido")
+    monto = db.Column(db.Float, nullable=False)
+    estado = db.Column(db.String(12), nullable=False, default="PENDING", index=True)  # estados de Wompi
+    tx_id = db.Column(db.String(60), index=True)
+    metodo = db.Column(db.String(40))
+    mensaje = db.Column(db.String(200))   # motivo que da Wompi cuando el pago no se aprueba
+    creado = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    actualizado = db.Column(db.DateTime)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+    venta_id = db.Column(db.Integer, index=True)   # venta donde se usó (un cobro aprobado se usa una sola vez)
+
+    @property
+    def aprobado(self):
+        return self.estado == "APPROVED"
 
 
 class PedidoItem(EmpresaMixin, db.Model):
@@ -1182,6 +1622,53 @@ class Gasto(EmpresaMixin, db.Model):
     gasto_fijo_id = db.Column(db.Integer, db.ForeignKey("mc_gastos_fijos.id"), index=True)
     gasto_fijo = db.relationship("GastoFijo")
     periodo = db.Column(db.String(7))   # "2026-11": mes al que corresponde el pago de un gasto fijo
+
+
+class Adjunto(EmpresaMixin, db.Model):
+    """Foto o PDF de soporte (comprobante) de un pendiente por aprobar, un gasto o un abono."""
+    __tablename__ = "mc_adjuntos"
+    id = db.Column(db.Integer, primary_key=True)
+    entidad = db.Column(db.String(20), nullable=False, index=True)   # pendiente | gasto | abono
+    ref_id = db.Column(db.Integer, nullable=False, index=True)
+    nombre = db.Column(db.String(160))
+    mime = db.Column(db.String(60))
+    datos = db.deferred(db.Column(db.LargeBinary))
+    creado = db.Column(db.DateTime, nullable=False, default=ahora)
+
+
+def adjuntos_de(entidad, ids):
+    """{ref_id: adjunto_id} del último adjunto de cada registro (para poner el 📎 en las listas)."""
+    ids = [i for i in ids if i]
+    if not ids:
+        return {}
+    return {a.ref_id: a.id for a in Adjunto.query.filter(Adjunto.entidad == entidad, Adjunto.ref_id.in_(ids)).order_by(Adjunto.id).all()}
+
+
+class GastoPendiente(EmpresaMixin, db.Model):
+    """Gasto reportado (ej. en el grupo de WhatsApp) que espera aprobación: no mueve plata hasta que se aprueba."""
+    __tablename__ = "mc_gastos_pendientes"
+    id = db.Column(db.Integer, primary_key=True)
+    creado = db.Column(db.DateTime, nullable=False, default=ahora, index=True)
+    fecha_reporte = db.Column(db.DateTime)                 # hora del mensaje
+    reportado_por = db.Column(db.String(80))
+    texto = db.Column(db.String(500))                      # lo que dice el mensaje
+    valor = db.Column(db.Float, default=0)
+    beneficiario = db.Column(db.String(140))               # a quién se le pagó (según el comprobante)
+    medio_txt = db.Column(db.String(60))                   # medio que dice el comprobante (Nequi, efectivo…)
+    referencia = db.Column(db.String(60))                  # número del comprobante
+    origen = db.Column(db.String(20), default="whatsapp")
+    tipo = db.Column(db.String(10), default="gasto")       # gasto (sale plata) | ingreso (pago o abono de un cliente)
+    clave = db.Column(db.String(64), unique=True)          # evita meter dos veces el mismo mensaje
+
+    @property
+    def es_ingreso(self):
+        return (self.tipo or "gasto") == "ingreso"
+    estado = db.Column(db.String(12), nullable=False, default="pendiente", index=True)   # pendiente | aprobado | rechazado
+    creado_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    revisado_por_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    revisado_por = db.relationship("Usuario", foreign_keys=[revisado_por_id])
+    revisado_fecha = db.Column(db.DateTime)
+    resultado = db.Column(db.String(300))                  # qué se registró al aprobar, o el motivo del rechazo
 
 
 class GastoFijo(EmpresaMixin, db.Model):
@@ -1276,6 +1763,19 @@ class Inversion(EmpresaMixin, db.Model):
     anulado = db.Column(db.Boolean, nullable=False, default=False)
     usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
     creado = db.Column(db.DateTime, nullable=False, default=ahora)
+    # aporte mayor del que hace parte (ej. «Reja del almacén» = tubos + pintura + mano de obra); vacío = aporte por sí solo
+    conjunto = db.Column(db.String(120), index=True)
+
+
+def nombre_conjunto(txt):
+    """Normaliza el nombre del aporte mayor y reusa el ya escrito aunque cambien mayúsculas o espacios."""
+    txt = " ".join((txt or "").split())[:120]
+    if not txt:
+        return None
+    for (c,) in db.session.query(Inversion.conjunto).filter(Inversion.conjunto.isnot(None)).distinct():
+        if c and normalizar(c) == normalizar(txt):
+            return c
+    return txt
 
 
 class InversionSoporte(EmpresaMixin, db.Model):
@@ -1396,19 +1896,159 @@ def asignar_codigo_interno(p):
     return p.codigo_interno
 
 
+
+# ============================================================ CRM: prospectos, recordatorios y promociones
+MOTOS_COMUNES = ["AKT NKD 125", "AKT CR4 125", "AKT TT 125", "AX100", "Boxer CT100", "Boxer S", "CB110", "CB125F",
+                 "CB190R", "Discover 125", "Gixxer 150", "GN125", "Hunk 160R", "NKD 125", "Platino 110", "Pulsar NS 125",
+                 "Pulsar NS 160", "Pulsar NS 200", "Pulsar 180", "Splendor", "Suzuki Best 125", "TVS Apache 160",
+                 "TVS Sport 100", "Viva R", "XTZ 125", "XTZ 150", "FZ 2.0", "YBR 125", "DT 125", "Libero 125",
+                 "Crypton FI", "BWS", "NMAX", "Dio 110", "Wave 110", "XR 150L", "XR 190L", "Eco Deluxe", "Advance R 110"]
+
+ESTADOS_PROSPECTO = {"nuevo": "Nuevo", "contactado": "Contactado", "interesado": "Interesado",
+                     "cliente": "Ya compró", "descartado": "Descartado"}
+
+
+def tel_wa(numero):
+    """Teléfono normalizado para WhatsApp (57 + 10 dígitos en Colombia). Vacío si no sirve."""
+    d = "".join(ch for ch in (numero or "") if ch.isdigit())
+    if len(d) == 10 and d.startswith("3"):
+        d = "57" + d
+    elif len(d) == 12 and d.startswith("57"):
+        pass
+    elif len(d) < 10:
+        return ""
+    return d
+
+
+class Prospecto(EmpresaMixin, db.Model):
+    """Contactos que llegaron por las campañas de redes (Facebook/Instagram) y aún no son clientes."""
+    __tablename__ = "mc_prospectos"
+    id = db.Column(db.Integer, primary_key=True)
+    nombre = db.Column(db.String(140))
+    telefono = db.Column(db.String(40), nullable=False)
+    tel_norm = db.Column(db.String(20), index=True)
+    moto = db.Column(db.String(80))
+    interes = db.Column(db.String(120))      # llantas, kit de arrastre…
+    campana = db.Column(db.String(120))      # de qué campaña llegó
+    estado = db.Column(db.String(12), nullable=False, default="nuevo")
+    notas = db.Column(db.String(300))
+    no_contactar = db.Column(db.Boolean, nullable=False, default=False)   # pidió que no le escribieran
+    cliente_id = db.Column(db.Integer, db.ForeignKey("mc_clientes.id"))
+    cliente = db.relationship("Cliente")
+    ultimo_envio = db.Column(db.DateTime)
+    envios = db.Column(db.Integer, nullable=False, default=0)
+    creado = db.Column(db.DateTime, nullable=False, default=ahora)
+
+    @property
+    def estado_nombre(self):
+        return ESTADOS_PROSPECTO.get(self.estado, self.estado)
+
+
+class Recordatorio(EmpresaMixin, db.Model):
+    """Aviso para escribirle a un cliente N días después de una compra (ej. cambio de aceite)."""
+    __tablename__ = "mc_recordatorios"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.Date, nullable=False, index=True)     # cuándo avisar
+    estado = db.Column(db.String(12), nullable=False, default="pendiente")  # pendiente / avisado / recompro / descartado
+    cliente_id = db.Column(db.Integer, db.ForeignKey("mc_clientes.id"), index=True)
+    cliente = db.relationship("Cliente")
+    venta_id = db.Column(db.Integer, db.ForeignKey("mc_ventas.id"), index=True)
+    venta = db.relationship("Venta")
+    producto_id = db.Column(db.Integer, db.ForeignKey("mc_productos.id"), index=True)
+    producto = db.relationship("Producto")
+    producto_nombre = db.Column(db.String(200))
+    nombre = db.Column(db.String(140))
+    telefono = db.Column(db.String(40))
+    tel_norm = db.Column(db.String(20), index=True)
+    moto = db.Column(db.String(80))
+    dias = db.Column(db.Integer)
+    compra_fecha = db.Column(db.Date)
+    avisado_fecha = db.Column(db.DateTime)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+
+
+class Promo(EmpresaMixin, db.Model):
+    """Promoción para enviar por WhatsApp a un grupo de clientes y/o prospectos."""
+    __tablename__ = "mc_promos"
+    id = db.Column(db.Integer, primary_key=True)
+    titulo = db.Column(db.String(140), nullable=False)
+    mensaje = db.Column(db.Text, nullable=False)
+    imagen = deferred(db.Column(db.LargeBinary))
+    imagen_mime = db.Column(db.String(40))
+    imagen_v = db.Column(db.Integer, nullable=False, default=0)
+    token = db.Column(db.String(40), unique=True)   # enlace público con la imagen (vista previa en WhatsApp)
+    filtros = db.Column(db.Text)                    # JSON con a quién va
+    creado = db.Column(db.DateTime, nullable=False, default=ahora)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+    usuario = db.relationship("Usuario")
+    activa = db.Column(db.Boolean, nullable=False, default=True)
+
+
+class PromoEnvio(EmpresaMixin, db.Model):
+    __tablename__ = "mc_promo_envios"
+    id = db.Column(db.Integer, primary_key=True)
+    promo_id = db.Column(db.Integer, db.ForeignKey("mc_promos.id"), nullable=False, index=True)
+    tel_norm = db.Column(db.String(20), nullable=False, index=True)
+    nombre = db.Column(db.String(140))
+    tipo = db.Column(db.String(10))     # cliente / prospecto
+    ref_id = db.Column(db.Integer)
+    fecha = db.Column(db.DateTime, nullable=False, default=ahora)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("mc_usuarios.id"))
+
+
 def semilla_empresa():
     """Datos mínimos de la empresa activa: configuración, efectivo y transferencias comunes, categorías."""
-    config()
+    cfg = config()
+    # pagos y salidas de la caja mayor hechos antes de los comprobantes: les da su número CE para poder reimprimir
+    for mm in (MovCajaMayor.query.filter(MovCajaMayor.tipo == "salida", MovCajaMayor.numero.is_(None),
+                                         MovCajaMayor.origen.in_(["pago_compra", "gasto", "manual"]))
+               .order_by(MovCajaMayor.id).all()):
+        mm.numero = cfg.sig_egreso_mayor or 1
+        cfg.sig_egreso_mayor = mm.numero + 1
     if not MedioPago.query.first():
         for i, (nom, tipo) in enumerate([("Efectivo", "efectivo"), ("Nequi", "transferencia"),
                                          ("Daviplata", "transferencia"), ("Bancolombia", "transferencia"),
                                          ("Datáfono", "tarjeta")]):
             db.session.add(MedioPago(nombre=nom, tipo=tipo, orden=i, activo=nom != "Datáfono"))
+    # Wompi: con las llaves puestas en Render aparece el medio de pago «Wompi» en la caja y en la tienda
+    import wompi
+    if wompi.activo() and not MedioPago.query.filter_by(wompi=True).first():
+        db.session.add(MedioPago(nombre="Wompi", tipo="tarjeta", wompi=True, orden=5,
+                                 detalle="Tarjeta, PSE, Nequi o Bancolombia (pago en línea)"))
     if not Categoria.query.first():
         for nom in ["Frenos", "Transmisión (kit de arrastre)", "Motor", "Eléctrico", "Iluminación",
                     "Suspensión", "Llantas y neumáticos", "Lubricantes", "Filtros", "Carburación e inyección",
                     "Embrague", "Carrocería y plásticos", "Accesorios", "Tornillería", "Herramientas"]:
             db.session.add(Categoria(nombre=nom))
+    for p in Producto.query.filter(Producto.busqueda.is_(None)).all():
+        p.actualizar_busqueda()
+    # ventas anuladas antes de existir el consecutivo de anulación: se numeran en el orden en que se anularon
+    for v in Venta.query.filter(Venta.estado == "anulada", Venta.anulada_numero.is_(None)) \
+            .order_by(Venta.anulada_fecha, Venta.id).all():
+        v.anulada_numero = siguiente("sig_anulacion")
+    # soporte único de la inversión inicial (versión anterior) -> pasa a la lista de soportes
+    for i in Inversion.query.filter(Inversion.soporte_v > 0).all():
+        if i.soporte and not i.soportes:
+            ext = "pdf" if i.soporte_mime == "application/pdf" else "jpg"
+            i.soportes.append(InversionSoporte(nombre=f"soporte.{ext}", mime=i.soporte_mime or "image/jpeg", datos=i.soporte))
+            i.soporte, i.soporte_v = None, 0
+    # aportes de socios registrados antes de existir el recibo: se numeran en orden
+    for a in AporteSocio.query.filter(AporteSocio.numero.is_(None)).order_by(AporteSocio.id).all():
+        a.numero = siguiente("sig_aporte")
+    # repuestos que se crearon antes de existir el código interno: se numeran en el orden en que se crearon
+    with db.session.no_autoflush:
+        for p in Producto.query.filter(or_(Producto.codigo_interno.is_(None), Producto.codigo_interno == "")) \
+                .order_by(Producto.id).all():
+            asignar_codigo_interno(p)
+            db.session.flush()
+    # recordatorios: los aceites quedan en 25 días (una sola vez; después se cambia en cada repuesto)
+    if not cfg.recordar_semilla:
+        for p in Producto.query.all():
+            texto = normalizar(p.nombre or "")
+            if p.recordar_dias is None and "aceite" in normalizar(p.nombre or "") and "filtro" not in texto:
+                p.recordar_dias = 25
+        cfg.recordar_semilla = True
     db.session.flush()
 
 
@@ -1466,3 +2106,12 @@ def migrar():
                     print(f"migrar: {tabla.name} ocupada ({e.orig.__class__.__name__}), reintento {intento}", flush=True)
                     time.sleep(3)
     db.session.commit()
+    # índice único del código de venta del POS (las bases que ya existían no lo traen)
+    try:
+        if pg:
+            db.session.execute(text("SET LOCAL lock_timeout = '8s'"))
+        db.session.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_mc_ventas_uid ON mc_ventas (uid)"))
+        db.session.commit()
+    except DBAPIError as e:
+        db.session.rollback()
+        print(f"migrar: no se creó el índice de uid ({e.orig.__class__.__name__})", flush=True)
