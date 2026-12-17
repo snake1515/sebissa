@@ -15,7 +15,7 @@ import unicodedata
 from sqlalchemy.exc import IntegrityError
 
 from models import CargaLote, CargaMasiva, Categoria, Config, Producto, config, config_bloqueada, db, formato_codigo_interno, letra_lote, separar_equivalencias, siguiente
-from services import ErrorNegocio, entrada
+from services import ErrorNegocio, entrada, salida
 
 COLUMNAS = [
     ("codigo_interno", "Código interno", "Déjalo vacío: la app asigna el consecutivo 0001, 0002…"),
@@ -293,8 +293,9 @@ class _CodigosInternos:
         self.cfg.sig_cod_interno = n + 1
 
 
-def _aplicar(datos, p, cats, carga, doc_lote, usuario_id, internos=None):
-    """Crea o actualiza el repuesto. Devuelve True si es nuevo."""
+def _aplicar(datos, p, cats, carga, doc_lote, usuario_id, internos=None, actualizar_stock=False):
+    """Crea o actualiza el repuesto. Devuelve True si es nuevo.
+    actualizar_stock: en un repuesto que ya existe, deja el stock igual al del archivo con un ajuste."""
     nuevo = p is None
     if nuevo:
         p = Producto(codigo=datos["codigo"], stock=0, costo_promedio=0, unidad="unidad",
@@ -347,10 +348,21 @@ def _aplicar(datos, p, cats, carga, doc_lote, usuario_id, internos=None):
                     nota=f"Carga masiva {carga.archivo or ''}", actualizar_ultimo=True)
         elif n["costo"]:
             p.ultimo_costo = n["costo"]
+    elif actualizar_stock and n["stock"] is not None:
+        dif = round(n["stock"] - (p.stock or 0), 4)
+        nota = f"Carga masiva {carga.archivo or ''}: stock del archivo {n['stock']:g}"
+        if dif > 0:
+            costo = n["costo"] or p.costo_promedio or p.ultimo_costo or 0
+            if not costo:
+                raise ErrorNegocio(f"{p.codigo}: trae stock pero no el costo unitario (escríbelo en la columna Costo)")
+            entrada(p, dif, costo, "ajuste_entrada", doc_lote, "carga", carga.id, usuario_id, nota=nota,
+                    actualizar_ultimo=bool(n["costo"]))
+        elif dif < 0:
+            salida(p, -dif, "ajuste_salida", doc_lote, "carga", carga.id, usuario_id, nota=nota, permitir_negativo=True)
     return nuevo
 
 
-def procesar_lote(carga, filas, indice, usuario_id):
+def procesar_lote(carga, filas, indice, usuario_id, actualizar_stock=False):
     """Procesa un bloque de filas. Cada fila queda aceptada o rechazada con su motivo.
     No hace commit (lo hace la ruta)."""
     if carga.estado != "en_progreso":
@@ -423,7 +435,7 @@ def procesar_lote(carga, filas, indice, usuario_id):
     try:
         with db.session.begin_nested():
             for f, datos in preparados:
-                if _aplicar(datos, datos["_destino"], cats, carga, doc_lote, usuario_id, internos):
+                if _aplicar(datos, datos["_destino"], cats, carga, doc_lote, usuario_id, internos, actualizar_stock):
                     creados += 1
                 else:
                     actualizados += 1
@@ -438,7 +450,7 @@ def procesar_lote(carga, filas, indice, usuario_id):
                  Producto.query.filter(db.func.lower(Producto.codigo) == datos["codigo"].lower()).first())
             try:
                 with db.session.begin_nested():
-                    if _aplicar(datos, p, cats, carga, doc_lote, usuario_id, internos):
+                    if _aplicar(datos, p, cats, carga, doc_lote, usuario_id, internos, actualizar_stock):
                         creados += 1
                     else:
                         actualizados += 1

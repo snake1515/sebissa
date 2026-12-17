@@ -1850,7 +1850,7 @@ def carga_lote():
         return jsonify(ok=False, error="La carga no existe; vuelve a empezar."), 404
     try:
         r = importador.procesar_lote(carga, datos.get("filas") or [], int(datos.get("indice") or 0),
-                                     current_user.id)
+                                     current_user.id, bool(datos.get("actualizar_stock")))
         db.session.commit()
     except ErrorNegocio as e:
         db.session.rollback()

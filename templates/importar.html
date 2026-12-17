@@ -14,7 +14,7 @@
     <ul class="muted" style="margin-top:14px;padding-left:18px">
       <li>El <b>código interno</b> no se cambia nunca: con él la app reconoce cada repuesto (aunque le cambies el código de proveedor o el nombre).</li>
       <li>Las columnas con título <b>gris</b> son informativas: lo que escribas ahí no cambia nada.</li>
-      <li>El <b>stock</b> de un repuesto que ya existe <b>no</b> se toca al subir: para eso usa Compras o Ajustes. En repuestos nuevos, Stock + Costo promedio entran como «Inventario inicial».</li>
+      <li>En repuestos nuevos, Stock + Costo promedio entran como «Inventario inicial». El <b>stock</b> de un repuesto que ya existe <b>no</b> se toca, salvo que marques «Actualizar el stock» al subir.</li>
       <li><b>Bodega = Virtual</b> con <b>Costo virtual</b> → entra a la bodega virtual.</li>
       <li><b>Activo = NO</b> → el repuesto se archiva. Si borras una fila del Excel, no pasa nada: el repuesto sigue en la app.</li>
       <li>Las categorías nuevas se crean solas. También se aceptan archivos CSV.</li>
@@ -29,6 +29,7 @@
       <input type="file" id="archivo" accept=".csv,.xlsx,.txt" style="display:none">
     </label>
     <p id="elegido" class="hint" style="margin-top:8px"></p>
+    <label class="check" style="margin-top:10px;display:flex;gap:8px;align-items:flex-start"><input type="checkbox" id="act_stock" style="margin-top:4px"> <span><b>Actualizar el stock</b> de los repuestos que ya existen con el del archivo. Cada diferencia queda como ajuste de entrada o salida en el kardex. Las celdas de stock vacías no cambian nada.</span></label>
     <button class="btn" id="subir" disabled style="margin-top:8px">Subir y procesar</button>
     <div id="progreso" style="display:none;margin-top:14px">
       <div style="display:flex;justify-content:space-between"><span id="etiqueta">Preparando…</span><b id="pct">0%</b></div>
@@ -181,6 +182,7 @@ btn.addEventListener('click', async () => {
     const filas = datos.filas;
     if (!filas.length) throw new Error('El archivo no tiene filas.');
 
+    if ($('act_stock').checked && !confirm('Se va a dejar el stock de cada repuesto igual al del archivo (con ajustes en el kardex). ¿Continuar?')) throw new Error('Carga cancelada.');
     const ini = await post("{{ url_for('carga_iniciar') }}", {archivo: f.name});
     const total = Math.ceil(filas.length / LOTE);
     let creados = 0, actualizados = 0, rechazados = 0, error = null;
@@ -189,7 +191,7 @@ btn.addEventListener('click', async () => {
       let intento = 0;
       while (true) {
         try {
-          const r = await post("{{ url_for('carga_lote') }}", {carga_id: ini.carga_id, indice: i, filas: filas.slice(i * LOTE, (i + 1) * LOTE)});
+          const r = await post("{{ url_for('carga_lote') }}", {carga_id: ini.carga_id, indice: i, filas: filas.slice(i * LOTE, (i + 1) * LOTE), actualizar_stock: $('act_stock').checked});
           creados += r.creados; actualizados += r.actualizados; rechazados += r.rechazados; break;
         } catch (e) { if (++intento >= 2) { error = `Se detuvo en el lote ${i + 1}: ${e.message}`; break; } await new Promise(s => setTimeout(s, 2000)); }
       }
